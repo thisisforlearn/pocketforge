@@ -42,7 +42,7 @@ func main() {
 	if os.Getenv("GOMEMLIMIT") == "" {
 		debug.SetMemoryLimit(200 << 20)
 	}
-	if os.Getenv("GOMAXPROCS") == "" {
+	if os.Getenv("GOGC") == "" {
 		debug.SetGCPercent(50)
 	}
 	_ = runtime.GOOS
@@ -108,10 +108,28 @@ func parseMB(s string) int {
 	if n <= 0 {
 		return 1024
 	}
+	if n > 2048 {
+		log.Printf("WARNING: POCKETFORGE_MAX_PUSH_MB=%d clamped to 2048 (phone flash protection)", n)
+		return 2048
+	}
 	return n
 }
 
 func printLANHints(addr string) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		// addr like ":8080" splits fine; bare "8080" does not.
+		host, port = "", addr
+	}
+	if port == "" {
+		port = "8080"
+	}
+	// Only print LAN URLs when bound to a wildcard address; a loopback bind
+	// would make them unreachable lies.
+	if host != "" && host != "0.0.0.0" && host != "::" {
+		fmt.Printf("  open: http://%s:%s (bind address)\n", host, port)
+		return
+	}
 	ifaces, _ := net.Interfaces()
 	for _, ifc := range ifaces {
 		if ifc.Flags&net.FlagUp == 0 || ifc.Flags&net.FlagLoopback != 0 {
@@ -127,14 +145,6 @@ func printLANHints(addr string) {
 				ip = v.IP
 			}
 			if ip != nil && ip.To4() != nil {
-				port := addr
-				if strings.HasPrefix(port, ":") {
-					port = "8080" + port[0:0] + port // keep simple below
-					port = addr[1:]
-				} else if strings.Contains(addr, ":") {
-					parts := strings.Split(addr, ":")
-					port = parts[len(parts)-1]
-				}
 				fmt.Printf("  open: http://%s:%s\n", ip.String(), port)
 			}
 		}

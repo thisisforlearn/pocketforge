@@ -30,22 +30,41 @@ var templatesFS embed.FS
 var staticCSS []byte
 
 type Config struct {
-	SiteName       string
-	DataDir        string
-	ReposDir       string
-	Version        string
-	MaxPushBytes   int64
-	PushChunkBytes int64
-	PartBytes      int64
+	SiteName           string
+	DataDir            string
+	ReposDir           string
+	Version            string
+	MaxPushBytes       int64
+	PushChunkBytes     int64
+	PartBytes          int64
+	DirectPushMaxBytes int64 // below this (Content-Length known) stream direct to git; 0 = 8MiB default
 }
 
 type Server struct {
-	cfg   Config
-	store *store.Store
-	tpl   *template.Template
+	cfg    Config
+	store  *store.Store
+	tpl    *template.Template
+	secret []byte
 
-	mu       sync.Mutex
-	loginTry map[string][]time.Time
+	mu         sync.Mutex
+	loginTry   map[string][]time.Time
+	gitSem     chan struct{}
+	mergeLocks sync.Map // repoID -> *sync.Mutex
+}
+
+func (s *Server) gitAcquire() bool {
+	select {
+	case s.gitSem <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+func (s *Server) gitRelease() { <-s.gitSem }
+
+func (s *Server) repoMergeLock(repoID int64) *sync.Mutex {
+	m, _ := s.mergeLocks.LoadOrStore(repoID, &sync.Mutex{})
+	return m.(*sync.Mutex)
 }
 
 func New(cfg Config, st *store.Store) (*Server, error) {
@@ -60,6 +79,9 @@ func New(cfg Config, st *store.Store) (*Server, error) {
 	}
 	if cfg.PartBytes <= 0 {
 		cfg.PartBytes = 40 << 20
+	}
+	if cfg.DirectPushMaxBytes <= 0 {
+		cfg.DirectPushMaxBytes = 8 << 20
 	}
 	funcs := template.FuncMap{
 		"md": func(s string) template.HTML {
@@ -134,13 +156,35 @@ func New(cfg Config, st *store.Store) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Server{cfg: cfg, store: st, tpl: tpl, loginTry: map[string][]time.Time{}}
-	// secret for signing (csrf double-submit does not need it; kept for future token signing)
-	if _, err := os.Stat(filepath.Join(cfg.DataDir, ".secret")); os.IsNotExist(err) {
-		b := make([]byte, 32)
-		_, _ = rand.Read(b)
-		_ = os.WriteFile(filepath.Join(cfg.DataDir, ".secret"), []byte(hex.EncodeToString(b)), 0o600)
+	// Server secret: binds CSRF tokens to sessions. Fail closed on RNG/IO errors.
+	secretPath := filepath.Join(cfg.DataDir, ".secret")
+	var secret []byte
+	if existing, err := os.ReadFile(secretPath); err == nil && len(existing) >= 32 {
+		if decoded, err := hex.DecodeString(string(existing)); err == nil && len(decoded) >= 16 {
+			secret = decoded
+		}
 	}
+	if secret == nil {
+		b := make([]byte, 32)
+		if _, err := rand.Read(b); err != nil {
+			return nil, fmt.Errorf("secret rng: %w", err)
+		}
+		secret = b
+		if err := os.WriteFile(secretPath, []byte(hex.EncodeToString(b)), 0o600); err != nil {
+			return nil, fmt.Errorf("write secret: %w", err)
+		}
+	}
+	s := &Server{cfg: cfg, store: st, tpl: tpl, secret: secret, loginTry: map[string][]time.Time{}, gitSem: make(chan struct{}, 2)}
+	// Startup sweep: spool dirs from pushes interrupted by LMK/kill in a
+	// previous run (single-process server: nothing live can own them now).
+	if entries, err := os.ReadDir(cfg.DataDir); err == nil {
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), "push-") {
+				_ = os.RemoveAll(filepath.Join(cfg.DataDir, e.Name()))
+			}
+		}
+	}
+	_ = os.RemoveAll(filepath.Join(cfg.ReposDir, "tmp"))
 	return s, nil
 }
 
@@ -159,7 +203,8 @@ func (s *Server) Handler() http.Handler {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "same-origin")
 		w.Header().Set("X-Frame-Options", "DENY")
-		w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'self'; img-src 'self' data: https:; frame-ancestors 'none'")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'self'; img-src 'self' data:; frame-ancestors 'none'")
+		w.Header().Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
 		s.route(w, r)
 	})
 }
@@ -195,25 +240,49 @@ func (s *Server) apiUser(r *http.Request) *store.User {
 	return nil
 }
 
+func reqSecure(r *http.Request) bool {
+	return r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+}
+
+func (s *Server) sessionCSRF(sess string) string {
+	mac := hmac.New(sha256.New, s.secret)
+	mac.Write([]byte("csrf:" + sess))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
 func (s *Server) csrfToken(w http.ResponseWriter, r *http.Request) string {
+	// Logged-in: token is HMAC-bound to the session (rotates on login/logout,
+	// cannot be planted via a sibling-subdomain cookie). Anonymous: random
+	// double-submit cookie.
+	if c, err := r.Cookie("pf_session"); err == nil && c.Value != "" {
+		return s.sessionCSRF(c.Value)
+	}
 	if c, err := r.Cookie("pf_csrf"); err == nil && c.Value != "" {
 		return c.Value
 	}
 	b := make([]byte, 16)
-	_, _ = rand.Read(b)
+	if _, err := rand.Read(b); err != nil {
+		log.Printf("csrf rng failed")
+		return ""
+	}
 	v := hex.EncodeToString(b)
-	http.SetCookie(w, &http.Cookie{Name: "pf_csrf", Value: v, Path: "/", HttpOnly: true, SameSite: http.SameSiteLaxMode})
+	http.SetCookie(w, &http.Cookie{Name: "pf_csrf", Value: v, Path: "/", HttpOnly: true, SameSite: http.SameSiteLaxMode, Secure: reqSecure(r)})
 	return v
 }
 
 func (s *Server) checkCSRF(w http.ResponseWriter, r *http.Request) bool {
-	c, err := r.Cookie("pf_csrf")
-	if err != nil || c.Value == "" {
-		http.Error(w, "missing CSRF cookie", 403)
+	var expected string
+	if c, err := r.Cookie("pf_session"); err == nil && c.Value != "" {
+		expected = s.sessionCSRF(c.Value)
+	} else if c, err := r.Cookie("pf_csrf"); err == nil && c.Value != "" {
+		expected = c.Value
+	}
+	if expected == "" {
+		http.Error(w, "missing CSRF token", 403)
 		return false
 	}
 	got := r.FormValue("csrf")
-	if got == "" || !hmac.Equal([]byte(got), []byte(c.Value)) {
+	if got == "" || !hmac.Equal([]byte(got), []byte(expected)) {
 		http.Error(w, "bad CSRF token", 403)
 		return false
 	}
@@ -241,6 +310,9 @@ func (s *Server) render(w http.ResponseWriter, r *http.Request, name string, dat
 		data["Err"] = e
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	if name == "settings.html" {
+		w.Header().Set("Cache-Control", "no-store")
+	}
 	if err := s.tpl.ExecuteTemplate(w, name, data); err != nil {
 		log.Printf("render %s: %v", name, err)
 	}
@@ -270,7 +342,60 @@ var (
 	tagRe      = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$`)
 )
 
-func validUsername(s string) bool { return usernameRe.MatchString(strings.ToLower(s)) }
+var reservedNames = map[string]bool{
+	"api": true, "static": true, "login": true, "logout": true, "register": true,
+	"explore": true, "new": true, "settings": true, "admin": true, "orgs": true,
+	"healthz": true, "favicon.ico": true,
+}
+
+func validUsername(s string) bool {
+	if reservedNames[strings.ToLower(s)] {
+		return false
+	}
+	return usernameRe.MatchString(strings.ToLower(s))
+}
+
+// validRefName is a conservative git ref-format check (branch/tag): rejects
+// leading "-", "..", "//", trailing "/" or ".", ".lock" components, spaces
+// and git's other forbidden characters. Unicode letters are allowed.
+func validRefName(s string) bool {
+	if s == "" || len(s) > 255 || strings.HasPrefix(s, "-") || strings.HasPrefix(s, "/") {
+		return false
+	}
+	if strings.Contains(s, "..") || strings.Contains(s, "//") || strings.HasSuffix(s, "/") || strings.HasSuffix(s, ".") {
+		return false
+	}
+	for _, r := range s {
+		if r <= ' ' || r == '~' || r == '^' || r == ':' || r == '?' || r == '*' || r == '[' || r == '\\' {
+			return false
+		}
+	}
+	for _, comp := range strings.Split(s, "/") {
+		if comp == "" || strings.HasPrefix(comp, ".") || strings.HasSuffix(comp, ".lock") {
+			return false
+		}
+	}
+	return true
+}
+
+// safeLocalPath validates a user-supplied redirect target (login next, star back).
+func safeLocalPath(s, fallback string) string {
+	if s == "" || strings.Contains(s, "\\") {
+		return fallback
+	}
+	for _, r := range s {
+		if r < ' ' || r == 0x7f {
+			return fallback
+		}
+	}
+	if !strings.HasPrefix(s, "/") || strings.HasPrefix(s, "//") {
+		return fallback
+	}
+	if len(s) > 1 && (s[1] == '/' || s[1] == '\\') {
+		return fallback
+	}
+	return s
+}
 func validRepoName(s string) bool {
 	if strings.Contains(s, "..") || strings.HasSuffix(strings.ToLower(s), ".git") {
 		return false
@@ -312,23 +437,33 @@ func (s *Server) loadRepo(w http.ResponseWriter, r *http.Request, owner, name st
 	return repo, true
 }
 
-func (s *Server) rateLimited(ip string) bool {
+func (s *Server) rateLimited(key string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := time.Now()
 	var keep []time.Time
-	for _, t := range s.loginTry[ip] {
+	for _, t := range s.loginTry[key] {
 		if now.Sub(t) < 5*time.Minute {
 			keep = append(keep, t)
 		}
 	}
-	s.loginTry[ip] = keep
+	if len(keep) == 0 {
+		delete(s.loginTry, key) // evict empty keys so the map can't grow forever
+	} else {
+		s.loginTry[key] = keep
+	}
 	return len(keep) >= 20
 }
-func (s *Server) noteLoginTry(ip string) {
+func (s *Server) noteLoginTry(key string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.loginTry[ip] = append(s.loginTry[ip], time.Now())
+	s.loginTry[key] = append(s.loginTry[key], time.Now())
+}
+
+// authKey scopes throttling to IP+account (per-IP alone either misses
+// distributed guessing or, behind a proxy, locks out everyone).
+func authKey(r *http.Request, username string) string {
+	return clientIP(r) + "|" + strings.ToLower(strings.TrimSpace(username))
 }
 
 func clientIP(r *http.Request) string {
@@ -339,18 +474,16 @@ func clientIP(r *http.Request) string {
 	return ip
 }
 
-func (s *Server) setSession(w http.ResponseWriter, tok string) {
-	secure := false
-	// If behind TLS terminator, honour proto header.
-	// (Keep simple: set Secure when request was over TLS)
+func (s *Server) setSession(w http.ResponseWriter, r *http.Request, tok string) {
 	http.SetCookie(w, &http.Cookie{
 		Name: "pf_session", Value: tok, Path: "/", HttpOnly: true,
-		SameSite: http.SameSiteLaxMode, MaxAge: 30 * 24 * 3600, Secure: secure,
+		SameSite: http.SameSiteLaxMode, MaxAge: 30 * 24 * 3600, Secure: reqSecure(r),
 	})
-	// rotate csrf on login
+	// rotate anon csrf cookie on login (logged-in CSRF is session-bound anyway)
 	b := make([]byte, 16)
-	_, _ = rand.Read(b)
-	http.SetCookie(w, &http.Cookie{Name: "pf_csrf", Value: hex.EncodeToString(b), Path: "/", HttpOnly: true, SameSite: http.SameSiteLaxMode})
+	if _, err := rand.Read(b); err == nil {
+		http.SetCookie(w, &http.Cookie{Name: "pf_csrf", Value: hex.EncodeToString(b), Path: "/", HttpOnly: true, SameSite: http.SameSiteLaxMode, Secure: reqSecure(r)})
+	}
 }
 
 func (s *Server) clearSession(w http.ResponseWriter) {

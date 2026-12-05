@@ -7,14 +7,15 @@
 <p class="muted small">@{{.Pull.Author}} wants to merge <span class="mono">{{if .Pull.SourceOwner}}{{.Pull.SourceOwner}}:{{end}}{{.Pull.SourceBranch}}</span> into <span class="mono">{{.Pull.TargetBranch}}</span> · opened {{datetime .Pull.CreatedAt}}</p>
 {{if .Pull.Body}}<div class="card md">{{.Pull.Body | md}}</div>{{end}}
 {{if eq .Pull.State "merged"}}<div class="flash">Merged {{if .Pull.MergedAt}}on {{datetime .Pull.MergedAt}}{{end}}{{if .Pull.MergeCommit}} · merge commit <a class="mono" href="/{{.Repo.OwnerName}}/{{.Repo.Name}}/commit/{{.Pull.MergeCommit}}">{{sha7 .Pull.MergeCommit}}</a>{{end}}</div>{{end}}
+{{if .HeadMissing}}<div class="errbox">⚠ The source branch or fork repository for this pull request no longer exists, so its changes can't be shown or merged. Close this pull request if the work is gone.</div>{{end}}
 
 {{if .DiffStat}}<h2 class="sec">Files changed</h2><div class="codebox"><pre class="diff">{{.DiffStat}}</pre></div>{{end}}
 {{if .Diff}}<h2 class="sec">Changes</h2><div class="codebox diff">{{range splitLines .Diff}}<div class="{{diffClass .}}">{{.}}</div>{{end}}</div>
 {{if .DiffTruncated}}<p class="hint">Diff truncated at 256 KB. Clone to see all.</p>{{end}}{{end}}
 
-{{if eq .Pull.State "open"}}
+{{if and (eq .Pull.State "open") (not .HeadMissing)}}
 <div class="rowbtns" style="margin:16px 0">
-{{if .CanWrite}}<form method="post" class="inlineform" onsubmit="return confirm('Merge this pull request into {{.Pull.TargetBranch}}?')"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="action" value="merge"><button class="btn primary" type="submit">Merge pull request</button></form>{{end}}
+{{if .CanWrite}}<form method="post" class="inlineform" onsubmit="return confirm('Merge this pull request into {{.Pull.TargetBranch}}?')"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="action" value="merge"><input type="hidden" name="head_sha" value="{{.HeadSha}}"><button class="btn primary" type="submit">Merge pull request</button></form>{{end}}
 {{if or .CanWrite (and .User (eq .User.Username .Pull.Author))}}<form method="post" class="inlineform"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="action" value="close"><button class="btn" type="submit">Close pull request</button></form>{{end}}
 </div>
 {{end}}

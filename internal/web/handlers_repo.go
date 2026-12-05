@@ -3,7 +3,9 @@ package web
 import (
 	"fmt"
 	"html/template"
+	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"regexp"
@@ -20,13 +22,43 @@ func (s *Server) canCreateRepoFor(u *store.User, ownerKind string, ownerID int64
 	if u == nil {
 		return false
 	}
-	if u.IsAdmin || u.CanCreateRepo {
-		return true
+	if ownerKind == "org" {
+		// Org-owned creation requires org admin (or instance admin) —
+		// the personal can_create flag alone must NEVER create repos
+		// inside someone else's org.
+		if u.IsAdmin {
+			return true
+		}
+		if ownerID <= 0 {
+			return false
+		}
+		if _, err := s.store.OrgByID(ownerID); err != nil {
+			return false
+		}
+		return s.store.OrgRole(ownerID, u.ID) == "admin"
 	}
-	if ownerKind == "org" && s.store.OrgRole(ownerID, u.ID) == "admin" {
-		return true
+	return u.IsAdmin || u.CanCreateRepo
+}
+
+// resolveBranchSegs resolves the longest prefix of segs that is an existing
+// branch (branches may contain slashes: feature/login). Returns branch and
+// the remaining path segments.
+func resolveBranchSegs(bare string, segs []string) (string, []string, bool) {
+	branches, err := gitops.ListBranches(bare)
+	if err != nil {
+		return "", segs, false
 	}
-	return false
+	set := map[string]bool{}
+	for _, b := range branches {
+		set[b.Name] = true
+	}
+	for n := len(segs); n >= 1; n-- {
+		cand := strings.Join(segs[:n], "/")
+		if set[cand] {
+			return cand, segs[n:], true
+		}
+	}
+	return "", segs, false
 }
 
 func (s *Server) handleNewRepo(w http.ResponseWriter, r *http.Request) {
@@ -37,8 +69,14 @@ func (s *Server) handleNewRepo(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
 		orgs, _ := s.store.OrgsForUser(u.ID)
+		canAny := s.canCreateRepoFor(u, "user", u.ID)
+		for _, o := range orgs {
+			if s.store.OrgRole(o.ID, u.ID) == "admin" {
+				canAny = true
+			}
+		}
 		s.render(w, r, "newrepo.html", map[string]any{
-			"Title": "New repository", "Orgs": orgs, "CanCreate": s.canCreateRepoFor(u, "user", u.ID),
+			"Title": "New repository", "Orgs": orgs, "CanCreate": canAny,
 		})
 	case http.MethodPost:
 		s.form(w, r)
@@ -73,12 +111,17 @@ func (s *Server) handleNewRepo(w http.ResponseWriter, r *http.Request) {
 		}
 		bare := s.BarePath(repo)
 		if err := gitops.InitBare(bare); err != nil {
+			log.Printf("git init bare failed: %v", err)
 			_ = s.store.DeleteRepo(repo.ID)
-			http.Error(w, "git init failed: "+err.Error(), 500)
+			http.Error(w, "could not create repository storage", 500)
 			return
 		}
 		if r.FormValue("initialize") == "1" {
-			_ = gitops.CreateInitialCommit(bare, repo.Name, desc, u.Username, u.Email)
+			if err := gitops.CreateInitialCommit(bare, repo.Name, desc, u.Username, u.Email); err != nil {
+				log.Printf("initial commit failed: %v", err)
+				redirect(w, r, "/"+repo.OwnerName+"/"+repo.Name+"?err=Repository+created+but+initial+commit+failed+(see+server+log)")
+				return
+			}
 			_ = s.store.TouchRepo(repo.ID)
 		}
 		redirect(w, r, "/"+repo.OwnerName+"/"+repo.Name+"?msg=Repository+created")
@@ -140,14 +183,23 @@ func (s *Server) handleFork(w http.ResponseWriter, r *http.Request) {
 				vis = r.FormValue("visibility")
 			}
 		}
-		forked, err := s.store.CreateRepo(ownerKind, ownerID, name, repo.Description, vis, &repo.ID)
+		if mine, _ := s.store.ReposForUser(u.ID); len(mine) >= 500 {
+			redirect(w, r, "/"+repo.OwnerName+"/"+repo.Name+"/fork?err=Repository+limit+(500)+reached")
+			return
+		}
+		forkDesc := r.FormValue("description")
+		if strings.TrimSpace(forkDesc) == "" {
+			forkDesc = repo.Description
+		}
+		forked, err := s.store.CreateRepo(ownerKind, ownerID, name, forkDesc, vis, &repo.ID)
 		if err != nil {
 			redirect(w, r, "/"+repo.OwnerName+"/"+repo.Name+"/fork?err=Name+taken+in+your+account")
 			return
 		}
 		if err := gitops.CopyBare(s.BarePath(repo), s.BarePath(forked)); err != nil {
+			log.Printf("fork copy failed: %v", err)
 			_ = s.store.DeleteRepo(forked.ID)
-			http.Error(w, "fork copy failed: "+err.Error(), 500)
+			http.Error(w, "fork copy failed", 500)
 			return
 		}
 		// preserve default branch
@@ -178,11 +230,10 @@ func (s *Server) handleStar(w http.ResponseWriter, r *http.Request) {
 	if !s.checkCSRF(w, r) {
 		return
 	}
-	_, _ = s.store.ToggleStar(repo.ID, u.ID)
-	back := r.FormValue("back")
-	if back == "" || !strings.HasPrefix(back, "/") {
-		back = "/" + repo.OwnerName + "/" + repo.Name
+	if _, err := s.store.ToggleStar(repo.ID, u.ID); err != nil {
+		log.Printf("star toggle failed: %v", err)
 	}
+	back := safeLocalPath(r.FormValue("back"), "/"+repo.OwnerName+"/"+repo.Name)
 	redirect(w, r, back)
 }
 
@@ -195,6 +246,7 @@ func (s *Server) repoViewData(repo *store.Repo, u *store.User) map[string]any {
 		"CanAdmin":        s.store.CanAdmin(repo, u),
 		"Starred":         u != nil && s.store.IsStarred(repo.ID, u.ID),
 		"CloneURL":        "",
+		"Tab":             "code",
 		"IsFork":          repo.ForkedFromID != nil,
 		"ForkSourceOwner": "",
 		"ForkSourceName":  "",
@@ -218,7 +270,11 @@ func (s *Server) handleRepoHome(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", 405)
 		return
 	}
-	s.renderRepoTree(w, r, repo, repo.DefaultBranch, "")
+	branch := repo.DefaultBranch
+	if q := r.URL.Query().Get("branch"); q != "" {
+		branch = q
+	}
+	s.renderRepoTree(w, r, repo, branch, "")
 }
 
 func (s *Server) renderRepoTree(w http.ResponseWriter, r *http.Request, repo *store.Repo, branch, subpath string) {
@@ -229,13 +285,34 @@ func (s *Server) renderRepoTree(w http.ResponseWriter, r *http.Request, repo *st
 	data["Branch"] = branch
 	data["Subpath"] = subpath
 	data["CloneHost"] = r.Host
+	scheme := "http"
+	if reqSecure(r) {
+		scheme = "https"
+	}
+	data["CloneURL"] = fmt.Sprintf("%s://%s/%s/%s.git", scheme, r.Host, repo.OwnerName, repo.Name)
+	// breadcrumbs + parent for subpath views
+	if subpath != "" {
+		segs := strings.Split(subpath, "/")
+		type crumb struct{ Name, Path string }
+		var crumbs []crumb
+		acc := ""
+		for _, sg := range segs {
+			acc = strings.TrimPrefix(acc+"/"+sg, "/")
+			crumbs = append(crumbs, crumb{Name: sg, Path: acc})
+		}
+		data["Crumbs"] = crumbs
+		parent := path.Dir(subpath)
+		if parent == "." {
+			parent = ""
+		}
+		data["ParentPath"] = parent
+	}
 
 	branches, _ := gitops.ListBranches(bare)
 	data["Branches"] = branches
 	data["IsEmpty"] = gitops.IsEmpty(bare)
 
 	if !data["IsEmpty"].(bool) {
-		// branch fallback: if requested branch missing use default
 		exists := false
 		for _, b := range branches {
 			if b.Name == branch {
@@ -243,20 +320,23 @@ func (s *Server) renderRepoTree(w http.ResponseWriter, r *http.Request, repo *st
 			}
 		}
 		if !exists && len(branches) > 0 {
-			branch = branches[0].Name
-			data["Branch"] = branch
+			// Visible error instead of silently showing another branch's files.
+			data["TreeError"] = "Branch not found: " + branch
+			data["Entries"] = []gitops.Entry{}
+			s.render(w, r, "repo.html", data)
+			return
 		}
 		entries, err := gitops.Tree(bare, branch, subpath)
 		if err != nil {
-			// path may be a file — redirect to blob
+			// path may be a file — redirect to blob (properly escaped)
 			if subpath != "" {
-				// check if it's a file
 				if _, ferr := gitops.ShowFileLimited(bare, branch, subpath, 1); ferr == nil {
-					redirect(w, r, fmt.Sprintf("/%s/%s/blob/%s/%s", repo.OwnerName, repo.Name, branch, subpath))
+					u := &url.URL{Path: fmt.Sprintf("/%s/%s/blob/%s/%s", repo.OwnerName, repo.Name, branch, subpath)}
+					redirect(w, r, u.String())
 					return
 				}
 			}
-			data["TreeError"] = err.Error()
+			data["TreeError"] = "Path not found: " + subpath
 			data["Entries"] = []gitops.Entry{}
 		} else {
 			data["Entries"] = entries
@@ -265,13 +345,11 @@ func (s *Server) renderRepoTree(w http.ResponseWriter, r *http.Request, repo *st
 		if commits, err := gitops.Log(bare, branch, 1, 0); err == nil && len(commits) > 0 {
 			data["LatestCommit"] = commits[0]
 		}
-		// README at root (or in subpath if none)
-		base := subpath
-		_ = base
-		// only fetch README for root view to save phone CPU
+		// README at root (common name variants; root only to save phone CPU)
 		if subpath == "" {
 			for _, e := range entries {
-				if e.Type == "blob" && strings.EqualFold(e.Name, "README.md") {
+				ln := strings.ToLower(e.Name)
+				if e.Type == "blob" && (ln == "readme.md" || ln == "readme" || ln == "readme.markdown" || ln == "readme.rst" || ln == "readme.txt") {
 					if content, err := gitops.ShowFile(bare, branch, e.Name); err == nil {
 						data["ReadmeHTML"] = template.HTML(markdown.Render(string(content)))
 					}
@@ -293,8 +371,17 @@ func (s *Server) handleRepoTree(w http.ResponseWriter, r *http.Request, owner, n
 		redirect(w, r, "/"+repo.OwnerName+"/"+repo.Name)
 		return
 	}
-	branch := rest[1]
-	subpath := strings.Join(rest[2:], "/")
+	// Longest-existing-branch resolution handles branches with slashes.
+	branch, remaining, resolved := resolveBranchSegs(s.BarePath(repo), rest[1:])
+	subpath := strings.Join(remaining, "/")
+	if !resolved {
+		branch = rest[1]
+		if len(rest) > 2 {
+			subpath = strings.Join(rest[2:], "/")
+		} else {
+			subpath = ""
+		}
+	}
 	if cp, okc := cleanSubpath(subpath); okc {
 		subpath = cp
 	} else {
@@ -316,42 +403,35 @@ func (s *Server) handleRepoFile(w http.ResponseWriter, r *http.Request, owner, n
 		http.Error(w, "bad file path", 400)
 		return
 	}
-	branch := rest[1]
-	filepathQS := strings.Join(rest[2:], "/")
+	bare := s.BarePath(repo)
+	branch, remaining, resolved := resolveBranchSegs(bare, rest[1:])
+	if !resolved || len(remaining) == 0 {
+		http.Error(w, "branch or file not found", 404)
+		return
+	}
+	filepathQS := strings.Join(remaining, "/")
 	if cp, okc := cleanSubpath(filepathQS); okc {
 		filepathQS = cp
 	} else {
 		http.Error(w, "bad path", 400)
 		return
 	}
-	bare := s.BarePath(repo)
 	data := s.repoViewData(repo, s.currentUser(r))
 	data["Title"] = filepathQS + " · " + repo.OwnerName + "/" + repo.Name
 	data["Branch"] = branch
 	data["FilePath"] = filepathQS
 	branches, _ := gitops.ListBranches(bare)
-	// fallback branch
-	found := false
-	for _, b := range branches {
-		if b.Name == branch {
-			found = true
-		}
-	}
-	if !found && len(branches) > 0 {
-		branch = branches[0].Name
-		data["Branch"] = branch
-	}
 	data["Branches"] = branches
 	data["Dir"] = path.Dir(filepathQS)
 
 	const limit = 2 << 20
-	content, err := gitops.ShowFileLimited(bare, branch, filepathQS, limit)
+	content, truncated, err := gitops.ShowFileLimitedTrunc(bare, branch, filepathQS, limit)
+	data["Truncated"] = truncated
 	if err != nil {
 		http.Error(w, "file not found", 404)
 		return
 	}
 	data["FileSize"] = len(content)
-	data["Truncated"] = len(content) >= limit
 	// binary check
 	isBin := false
 	probe := content
@@ -379,26 +459,51 @@ func (s *Server) handleRepoCommits(w http.ResponseWriter, r *http.Request, owner
 	if !ok {
 		return
 	}
+	bare := s.BarePath(repo)
 	branch := repo.DefaultBranch
 	if len(rest) >= 2 {
-		branch = rest[1]
+		// longest-branch-prefix (branches with slashes)
+		if b, _, ok := resolveBranchSegs(bare, rest[1:]); ok {
+			branch = b
+		} else {
+			branch = strings.Join(rest[1:], "/")
+		}
 	}
 	if q := r.URL.Query().Get("branch"); q != "" {
 		branch = q
+	}
+	if !validRefName(branch) && branch != repo.DefaultBranch {
+		// still allow resolution check below to 404 with a clean message
+	}
+	branches, _ := gitops.ListBranches(bare)
+	branchExists := len(branches) == 0
+	for _, b := range branches {
+		if b.Name == branch {
+			branchExists = true
+		}
+	}
+	if !branchExists {
+		http.Error(w, "branch not found", 404)
+		return
 	}
 	page := atoiDefault(r.URL.Query().Get("page"), 1)
 	if page < 1 {
 		page = 1
 	}
-	bare := s.BarePath(repo)
-	branches, _ := gitops.ListBranches(bare)
-	commits, _ := gitops.Log(bare, branch, 30, (page-1)*30)
+	// Fetch one extra to know whether an "Older" page exists.
+	fetched, _ := gitops.Log(bare, branch, 31, (page-1)*30)
+	hasNext := len(fetched) > 30
+	commits := fetched
+	if hasNext {
+		commits = fetched[:30]
+	}
 	data := s.repoViewData(repo, s.currentUser(r))
 	data["Title"] = "Commits · " + repo.OwnerName + "/" + repo.Name
 	data["Branch"] = branch
 	data["Branches"] = branches
 	data["Commits"] = commits
 	data["Page"] = page
+	data["HasNext"] = hasNext
 	s.render(w, r, "commits.html", data)
 }
 
@@ -460,13 +565,17 @@ func (s *Server) handleBranches(w http.ResponseWriter, r *http.Request, owner, n
 			return
 		}
 		bname := r.FormValue("branch")
-		if bname == "" || bname == repo.DefaultBranch {
-			redirect(w, r, "/"+repo.OwnerName+"/"+repo.Name+"/branches?err=Cannot+delete+default+branch")
+		if bname == "" || bname == repo.DefaultBranch || !validRefName(bname) {
+			redirect(w, r, "/"+repo.OwnerName+"/"+repo.Name+"/branches?err=Cannot+delete+that+branch")
+			return
+		}
+		if s.store.HasOpenPullForBranch(repo.ID, bname, true) || s.store.HasOpenPullForBranch(repo.ID, bname, false) {
+			redirect(w, r, "/"+repo.OwnerName+"/"+repo.Name+"/branches?err=Branch+is+used+by+an+open+pull+request")
 			return
 		}
 		_, stderr, err := runGitForWeb(bare, "update-ref", "-d", "refs/heads/"+bname)
-		_ = stderr
 		if err != nil {
+			log.Printf("branch delete failed: %v %s", err, stderr)
 			redirect(w, r, "/"+repo.OwnerName+"/"+repo.Name+"/branches?err=Delete+failed")
 			return
 		}
@@ -514,8 +623,27 @@ func (s *Server) handleRepoSettings(w http.ResponseWriter, r *http.Request, owne
 			if defb == "" {
 				defb = repo.DefaultBranch
 			}
-			_ = s.store.UpdateRepo(repo.ID, desc, vis, defb)
-			_ = gitops.SetHead(s.BarePath(repo), defb)
+			if !validRefName(defb) {
+				redirect(w, r, "/"+repo.OwnerName+"/"+repo.Name+"/settings?err=Invalid+default+branch")
+				return
+			}
+			bare := s.BarePath(repo)
+			if !gitops.IsEmpty(bare) && !gitops.RefExists(bare, "refs/heads/"+defb) {
+				redirect(w, r, "/"+repo.OwnerName+"/"+repo.Name+"/settings?err=Default+branch+does+not+exist")
+				return
+			}
+			if err := s.store.UpdateRepo(repo.ID, desc, vis, defb); err != nil {
+				log.Printf("repo update failed: %v", err)
+				redirect(w, r, "/"+repo.OwnerName+"/"+repo.Name+"/settings?err=Save+failed")
+				return
+			}
+			if !gitops.IsEmpty(bare) {
+				if err := gitops.SetHead(bare, defb); err != nil {
+					log.Printf("set HEAD failed: %v", err)
+					redirect(w, r, "/"+repo.OwnerName+"/"+repo.Name+"/settings?err=Saved+but+HEAD+update+failed")
+					return
+				}
+			}
 			redirect(w, r, "/"+repo.OwnerName+"/"+repo.Name+"/settings?msg=Saved")
 			return
 		case "collab_add":
@@ -535,18 +663,19 @@ func (s *Server) handleRepoSettings(w http.ResponseWriter, r *http.Request, owne
 			redirect(w, r, "/"+repo.OwnerName+"/"+repo.Name+"/settings?msg=Removed")
 			return
 		case "hook_add":
-			url := strings.TrimSpace(r.FormValue("url"))
-			if !strings.HasPrefix(url, "http://") && !strings.HasPrefix(url, "https://") {
-				redirect(w, r, "/"+repo.OwnerName+"/"+repo.Name+"/settings?err=Webhook+URL+must+be+http(s)")
+			urlStr := strings.TrimSpace(r.FormValue("url"))
+			if err := validateWebhookURL(urlStr); err != nil {
+				redirect(w, r, "/"+repo.OwnerName+"/"+repo.Name+"/settings?err=Webhook+URL+rejected+(must+be+http(s)+to+a+public+address)")
 				return
 			}
+			url := urlStr
 			_ = s.store.CreateWebhook(repo.ID, url, r.FormValue("secret"), r.FormValue("events"))
 			redirect(w, r, "/"+repo.OwnerName+"/"+repo.Name+"/settings?msg=Webhook+added")
 			return
 		case "hook_delete":
 			var id int64
 			fmt.Sscanf(r.FormValue("hook_id"), "%d", &id)
-			_ = s.store.DeleteWebhook(id)
+			_ = s.store.DeleteWebhook(repo.ID, id)
 			redirect(w, r, "/"+repo.OwnerName+"/"+repo.Name+"/settings?msg=Webhook+deleted")
 			return
 		case "delete":
@@ -555,8 +684,14 @@ func (s *Server) handleRepoSettings(w http.ResponseWriter, r *http.Request, owne
 				return
 			}
 			bare := s.BarePath(repo)
-			_ = s.store.DeleteRepo(repo.ID)
-			_ = os.RemoveAll(bare)
+			if err := s.store.DeleteRepo(repo.ID); err != nil {
+				log.Printf("repo delete failed: %v", err)
+				redirect(w, r, "/"+repo.OwnerName+"/"+repo.Name+"/settings?err=Delete+failed")
+				return
+			}
+			if err := os.RemoveAll(bare); err != nil {
+				log.Printf("repo dir remove failed: %v", err)
+			}
 			redirect(w, r, "/"+repo.OwnerName+"?msg=Repository+deleted")
 			return
 		}
@@ -595,17 +730,32 @@ func (s *Server) handleCompare(w http.ResponseWriter, r *http.Request, owner, na
 	}
 	base, head := parts[0], parts[1]
 	bare := s.BarePath(repo)
-	diff, trunc, err := gitops.DiffBetween(bare, base, head, 256<<10)
-	if err != nil {
-		http.Error(w, err.Error(), 400)
+	if !validRefName(base) || !validRefName(head) {
+		http.Error(w, "bad ref in compare", 400)
 		return
 	}
+	if _, err := gitops.ResolveRef(bare, base); err != nil {
+		http.Error(w, "base ref not found: "+base, 404)
+		return
+	}
+	if _, err := gitops.ResolveRef(bare, head); err != nil {
+		http.Error(w, "head ref not found: "+head, 404)
+		return
+	}
+	diff, trunc, err := gitops.DiffBetween(bare, base, head, 256<<10)
+	if err != nil {
+		log.Printf("compare diff failed: %v", err)
+		http.Error(w, "compare failed", 400)
+		return
+	}
+	stat, _ := gitops.DiffStat(bare, base, head)
 	data := s.repoViewData(repo, s.currentUser(r))
 	data["Title"] = "Compare · " + repo.OwnerName + "/" + repo.Name
 	data["Base"] = base
 	data["Head"] = head
 	data["Diff"] = diff
 	data["DiffTruncated"] = trunc
+	data["DiffStat"] = stat
 	s.render(w, r, "compare.html", data)
 }
 
@@ -616,12 +766,13 @@ func (s *Server) handleArchive(w http.ResponseWriter, r *http.Request, owner, na
 	if !ok {
 		return
 	}
-	// rest: archive, {ref}.tar.gz | {ref}.zip
+	// rest: archive, {ref}.tar.gz | {ref}.zip — ref may contain slashes, so
+	// join all remaining segments before stripping the suffix.
 	if len(rest) < 2 {
 		http.Error(w, "bad archive ref", 400)
 		return
 	}
-	file := rest[1]
+	file := strings.Join(rest[1:], "/")
 	var format, ref string
 	if strings.HasSuffix(file, ".tar.gz") {
 		format, ref = "tar.gz", strings.TrimSuffix(file, ".tar.gz")
@@ -631,11 +782,17 @@ func (s *Server) handleArchive(w http.ResponseWriter, r *http.Request, owner, na
 		http.Error(w, "format must be .zip or .tar.gz", 400)
 		return
 	}
-	if !regexp.MustCompile(`^[A-Za-z0-9._/-]+$`).MatchString(ref) || strings.Contains(ref, "..") {
+	if !validRefName(ref) && !regexp.MustCompile(`^[a-fA-F0-9]{7,40}$`).MatchString(ref) {
 		http.Error(w, "bad ref", 400)
 		return
 	}
-	pipe, err := gitops.Archive(s.BarePath(repo), ref, format)
+	bare := s.BarePath(repo)
+	// Verify the ref EXISTS before committing to a 200 download response.
+	if _, err := gitops.ResolveRef(bare, ref); err != nil {
+		http.Error(w, "ref not found", 404)
+		return
+	}
+	pipe, err := gitops.Archive(bare, ref, format)
 	if err != nil {
 		http.Error(w, "archive failed", 500)
 		return
@@ -675,13 +832,15 @@ func (s *Server) handleReleases(w http.ResponseWriter, r *http.Request, owner, n
 		action := r.FormValue("action")
 		if action == "delete" {
 			tag := r.FormValue("tag")
-			_ = s.store.DeleteRelease(repo.ID, tag)
-			_ = gitops.DeleteTag(bare, tag)
+			if validRefName(tag) {
+				_ = s.store.DeleteRelease(repo.ID, tag)
+				_ = gitops.DeleteTag(bare, tag)
+			}
 			redirect(w, r, "/"+repo.OwnerName+"/"+repo.Name+"/releases?msg=Release+deleted")
 			return
 		}
 		tag := strings.TrimSpace(r.FormValue("tag"))
-		if !tagRe.MatchString(tag) || strings.Contains(tag, "..") {
+		if !validRefName(tag) {
 			redirect(w, r, "/"+repo.OwnerName+"/"+repo.Name+"/releases?err=Invalid+tag")
 			return
 		}
@@ -689,10 +848,15 @@ func (s *Server) handleReleases(w http.ResponseWriter, r *http.Request, owner, n
 		if target == "" {
 			target = repo.DefaultBranch
 		}
+		if _, err := gitops.ResolveRef(bare, target); err != nil {
+			redirect(w, r, "/"+repo.OwnerName+"/"+repo.Name+"/releases?err=Target+branch+or+commit+not+found")
+			return
+		}
 		// create git tag if missing
 		if !gitops.RefExists(bare, "refs/tags/"+tag) {
 			if err := gitops.CreateTag(bare, tag, target); err != nil {
-				redirect(w, r, "/"+repo.OwnerName+"/"+repo.Name+"/releases?err="+err.Error())
+				log.Printf("create tag failed: %v", err)
+				redirect(w, r, "/"+repo.OwnerName+"/"+repo.Name+"/releases?err=Could+not+create+tag")
 				return
 			}
 		}

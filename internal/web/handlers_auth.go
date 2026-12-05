@@ -36,19 +36,20 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	case http.MethodGet:
 		s.render(w, r, "auth.html", map[string]any{"Title": "Sign in", "Mode": "login", "Next": r.URL.Query().Get("next")})
 	case http.MethodPost:
-		if s.rateLimited(clientIP(r)) {
-			s.render(w, r, "auth.html", map[string]any{"Title": "Sign in", "Mode": "login", "Err": "Too many attempts. Wait a few minutes."})
-			return
-		}
 		s.form(w, r)
 		if !s.checkCSRF(w, r) {
 			return
 		}
 		username := strings.ToLower(strings.TrimSpace(r.FormValue("username")))
 		password := r.FormValue("password")
+		key := authKey(r, username)
+		if s.rateLimited(key) {
+			s.render(w, r, "auth.html", map[string]any{"Title": "Sign in", "Mode": "login", "Err": "Too many attempts for this account. Wait a few minutes."})
+			return
+		}
 		u, err := s.store.Authenticate(username, password)
 		if err != nil {
-			s.noteLoginTry(clientIP(r))
+			s.noteLoginTry(key)
 			s.render(w, r, "auth.html", map[string]any{"Title": "Sign in", "Mode": "login", "Err": "Incorrect username or password."})
 			return
 		}
@@ -57,12 +58,8 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "session error", 500)
 			return
 		}
-		s.setSession(w, tok)
-		next := r.FormValue("next")
-		if next == "" || !strings.HasPrefix(next, "/") || strings.HasPrefix(next, "//") {
-			next = "/"
-		}
-		redirect(w, r, next)
+		s.setSession(w, r, tok)
+		redirect(w, r, safeLocalPath(r.FormValue("next"), "/"))
 	default:
 		http.Error(w, "method not allowed", 405)
 	}
@@ -74,7 +71,9 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.form(w, r)
-	_ = s.checkCSRF(w, r)
+	if !s.checkCSRF(w, r) {
+		return
+	}
 	if c, err := r.Cookie("pf_session"); err == nil {
 		_ = s.store.DeleteSession(c.Value)
 	}
@@ -108,15 +107,18 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		email := strings.TrimSpace(r.FormValue("email"))
 		password := r.FormValue("password")
 		if !validUsername(username) {
+			s.noteLoginTry(authKey(r, username))
 			s.render(w, r, "auth.html", map[string]any{"Title": "Sign up", "Mode": "register", "Err": "Username: 3–32 chars, lowercase letters, digits, hyphens, starting with a letter."})
 			return
 		}
 		if len(password) < 8 {
+			s.noteLoginTry(authKey(r, username))
 			s.render(w, r, "auth.html", map[string]any{"Title": "Sign up", "Mode": "register", "Err": "Password must be at least 8 characters."})
 			return
 		}
 		u, err := s.store.Register(username, email, password)
 		if err != nil {
+			s.noteLoginTry(authKey(r, username))
 			if err == store.ErrExists {
 				s.render(w, r, "auth.html", map[string]any{"Title": "Sign up", "Mode": "register", "Err": "That username is taken."})
 				return
@@ -125,7 +127,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		tok, _ := s.store.CreateSession(u.ID)
-		s.setSession(w, tok)
+		s.setSession(w, r, tok)
 		if u.IsAdmin {
 			redirect(w, r, "/?msg=Welcome+admin.+First+account+is+instance+admin.")
 		} else {
@@ -166,14 +168,32 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 				redirect(w, r, "/settings?err=New+password+too+short")
 				return
 			}
-			_ = s.store.SetPassword(u.ID, newp)
-			redirect(w, r, "/settings?msg=Password+changed")
+			if err := s.store.SetPassword(u.ID, newp); err != nil {
+				redirect(w, r, "/settings?err=Could+not+change+password")
+				return
+			}
+			// Revoke every other session and ALL tokens: a stolen session
+			// must not survive a password change.
+			curTok := ""
+			if c, err := r.Cookie("pf_session"); err == nil {
+				curTok = c.Value
+			}
+			_ = s.store.RevokeAllSessions(u.ID, curTok)
+			_ = s.store.RevokeAllTokens(u.ID)
+			redirect(w, r, "/settings?msg=Password+changed.+Other+sessions+and+tokens+revoked.")
 		case "token":
+			// Minting a token requires re-authentication (hijacked session alone is not enough).
+			if _, err := s.store.Authenticate(u.Username, r.FormValue("current_password")); err != nil {
+				s.noteLoginTry(authKey(r, u.Username))
+				tokens, _ := s.store.ListTokens(u.ID)
+				s.render(w, r, "settings.html", map[string]any{"Title": "Settings", "Profile": u, "Tokens": tokens, "Err": "Current password required to create a token."})
+				return
+			}
 			name := strings.TrimSpace(r.FormValue("name"))
 			if name == "" {
 				name = "token"
 			}
-			plain, err := s.store.CreateToken(u.ID, name)
+			plain, err := s.store.CreateTokenScope(u.ID, name, r.FormValue("scope"))
 			if err != nil {
 				http.Error(w, "token error", 500)
 				return
@@ -273,6 +293,15 @@ func (s *Server) handleNewOrg(w http.ResponseWriter, r *http.Request) {
 	case http.MethodPost:
 		s.form(w, r)
 		if !s.checkCSRF(w, r) {
+			return
+		}
+		// Org creation must not mint repo-creation rights: gate it like repos.
+		if !u.IsAdmin && !u.CanCreateRepo {
+			s.render(w, r, "org.html", map[string]any{"Title": "New organization", "Mode": "new", "Err": "Creating organizations needs admin approval (same as repositories)."})
+			return
+		}
+		if orgs, _ := s.store.OrgsForUser(u.ID); len(orgs) >= 20 {
+			s.render(w, r, "org.html", map[string]any{"Title": "New organization", "Mode": "new", "Err": "Organization limit (20) reached."})
 			return
 		}
 		name := strings.ToLower(strings.TrimSpace(r.FormValue("name")))

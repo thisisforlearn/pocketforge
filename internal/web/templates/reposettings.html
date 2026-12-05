@@ -9,9 +9,8 @@
 <div class="field"><label>Visibility</label><select name="visibility">
 <option value="public"{{if eq .Repo.Visibility "public"}} selected{{end}}>Public</option>
 <option value="private"{{if eq .Repo.Visibility "private"}} selected{{end}}>Private</option></select></div>
-<div class="field"><label>Default branch</label>
-<select name="default_branch">{{range .Branches}}<option value="{{.Name}}"{{if eq .Name $.Repo.DefaultBranch}} selected{{end}}>{{.Name}}</option>{{end}}
-<option value="main">main</option></select></div>
+<div class="field"><label for="defbranch">Default branch</label>
+<select id="defbranch" name="default_branch">{{range .Branches}}<option value="{{.Name}}"{{if eq .Name $.Repo.DefaultBranch}} selected{{end}}>{{.Name}}</option>{{end}}</select></div>
 <button class="btn primary" type="submit">Save changes</button></form></div>
 
 <div class="card"><h2 class="sec" style="margin-top:0">Collaborators</h2>
@@ -37,6 +36,6 @@
 <div class="card" style="border-color:#5a2b27"><h2 class="sec" style="margin-top:0;color:#ff8f88">Danger zone</h2>
 <p class="small muted">Delete this repository and all its issues, pull requests and history. This cannot be undone. Type <span class="mono">{{.Repo.Name}}</span> to confirm.</p>
 <form method="post" onsubmit="return confirm('Permanently delete this repository?')"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="action" value="delete">
-<div class="field"><input type="text" name="confirm" placeholder="{{.Repo.Name}}" required autocapitalize="none"></div>
+<div class="field"><label for="confirmdel">Type the repository name to confirm deletion</label><input id="confirmdel" type="text" name="confirm" placeholder="{{.Repo.Name}}" required autocapitalize="none"></div>
 <button class="btn danger" type="submit">Delete repository</button></form></div>
 {{template "foot" .}}

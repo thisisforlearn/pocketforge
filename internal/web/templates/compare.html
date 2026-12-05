@@ -2,6 +2,7 @@
 {{template "repohead" .}}
 {{template "repotabs" .}}
 <h1 style="font-size:1.25rem">Compare <span class="mono">{{.Base}}</span> … <span class="mono">{{.Head}}</span></h1>
+{{if .DiffStat}}<div class="codebox" style="margin-bottom:12px"><pre class="diff">{{.DiffStat}}</pre></div>{{end}}
 {{if .Diff}}<div class="codebox diff">{{range splitLines .Diff}}<div class="{{diffClass .}}">{{.}}</div>{{end}}</div>
 {{if .DiffTruncated}}<p class="hint">Diff truncated for phone performance.</p>{{end}}
 {{else}}<div class="card empty">No differences.</div>{{end}}

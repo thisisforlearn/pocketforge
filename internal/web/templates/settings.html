@@ -20,10 +20,12 @@
 <div class="card"><h2 class="sec" style="margin-top:0">Personal access tokens</h2>
 <p class="small muted">Use a token as your <span class="mono">git push</span> password: <span class="mono">git push http://host/owner/repo.git</span> → username = your username, password = token. Tokens are shown once — copy it now.</p>
 {{if .NewToken}}<div class="flash"><div class="small">New token (copy it now, it won't be shown again):</div><div class="mono" style="word-break:break-all;font-size:1.02rem;margin-top:6px">{{.NewToken}}</div></div>{{end}}
-{{if .Tokens}}<table class="simple">{{range .Tokens}}<tr><td>{{.Name}}</td><td class="small faint">{{date .CreatedAt}}{{if .LastUsed}} · last used {{datetime .LastUsed}}{{else}} · never used{{end}}</td>
+{{if .Tokens}}<table class="simple">{{range .Tokens}}<tr><td>{{.Name}} <span class="badge">{{.Scope}}</span></td><td class="small faint">created {{date .CreatedAt}}{{if .LastUsed}} · last used {{datetime .LastUsed}}{{else}} · never used{{end}}{{if .ExpiresAt}} · expires {{date .ExpiresAt}}{{end}}</td>
 <td style="text-align:right"><form class="inlineform" method="post"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="action" value="revoke"><input type="hidden" name="token_id" value="{{.ID}}"><button class="btn small danger" type="submit">Revoke</button></form></td></tr>{{end}}</table>{{else}}<p class="muted small">No tokens yet.</p>{{end}}
 <hr class="sep">
-<form method="post" class="rowbtns"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="action" value="token">
-<input type="text" name="name" placeholder="Token name (e.g. laptop)" required style="flex:1;min-width:160px">
+<form method="post"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="action" value="token">
+<div class="field"><label>Token name</label><input type="text" name="name" placeholder="e.g. laptop" required></div>
+<div class="field"><label>Scope</label><select name="scope"><option value="write">write — push &amp; API create (90 days)</option><option value="read">read-only — clone only (90 days)</option></select></div>
+<div class="field"><label>Current password (required)</label><input type="password" name="current_password" required autocomplete="current-password"></div>
 <button class="btn primary" type="submit">Create token</button></form></div>
 {{template "foot" .}}

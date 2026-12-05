@@ -130,13 +130,15 @@ type Token struct {
 	ID        int64
 	UserID    int64
 	Name      string
+	Scope     string // read | write
+	ExpiresAt time.Time
 	CreatedAt time.Time
 	LastUsed  *time.Time
 }
 
 func Open(path string) (*Store, error) {
 	// Pragma-tuning via DSN: applied to every connection.
-	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=temp_store(MEMORY)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)&_pragma=cache_size(-2000)", path)
+	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=temp_store(MEMORY)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)&_pragma=cache_size(-16000)&_pragma=journal_size_limit(4194304)", path)
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
@@ -278,10 +280,48 @@ CREATE TABLE IF NOT EXISTS settings(
  key TEXT PRIMARY KEY,
  value TEXT NOT NULL
 );
-INSERT OR IGNORE INTO settings(key,value) VALUES('registration_open','1');
+INSERT OR IGNORE INTO settings(key,value) VALUES('registration_open','1'); -- open signup (instance owner's choice); admin can close in /admin. Register the first (admin) account immediately on a private network.
+CREATE INDEX IF NOT EXISTS idx_repos_forked ON repos(forked_from_id);
+CREATE INDEX IF NOT EXISTS idx_repos_vis_updated ON repos(visibility,updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_comments_target ON comments(target_type,target_id,id);
+CREATE INDEX IF NOT EXISTS idx_webhooks_repo ON webhooks(repo_id);
+CREATE INDEX IF NOT EXISTS idx_tokens_user ON tokens(user_id);
+CREATE INDEX IF NOT EXISTS idx_stars_user ON stars(user_id);
+CREATE INDEX IF NOT EXISTS idx_collab_user ON collaborators(user_id);
+CREATE INDEX IF NOT EXISTS idx_orgmembers_user ON org_members(user_id);
+CREATE INDEX IF NOT EXISTS idx_issues_repo_state ON issues(repo_id,state,number DESC);
+CREATE INDEX IF NOT EXISTS idx_pulls_repo_state ON pulls(repo_id,state,number DESC);
+CREATE INDEX IF NOT EXISTS idx_releases_repo ON releases(repo_id,id DESC);
+CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
+CREATE INDEX IF NOT EXISTS idx_repos_owner ON repos(owner_kind,owner_id,name);
 `
 	_, err := s.DB.Exec(schema)
-	return err
+	if err != nil {
+		return err
+	}
+	// Additive migrations for pre-existing databases (ignore "duplicate column").
+	_, _ = s.DB.Exec(`ALTER TABLE tokens ADD COLUMN expires_at TEXT NOT NULL DEFAULT ''`)
+	_, _ = s.DB.Exec(`ALTER TABLE tokens ADD COLUMN scope TEXT NOT NULL DEFAULT 'write'`)
+	// Purge long-expired sessions opportunistically.
+	_, _ = s.DB.Exec(`DELETE FROM sessions WHERE expires_at < datetime('now')`)
+	return nil
+}
+
+func clampText(s string, maxRunes int) string {
+	r := []rune(s)
+	if len(r) > maxRunes {
+		return string(r[:maxRunes])
+	}
+	return s
+}
+func clampLimit(n, def, max int) int {
+	if n <= 0 {
+		return def
+	}
+	if n > max {
+		return max
+	}
+	return n
 }
 
 // ---------- password hashing (PBKDF2-HMAC-SHA256, stdlib only) ----------
@@ -310,12 +350,19 @@ func pbkdf2(password, salt []byte, iter, keyLen int) []byte {
 	return dk[:keyLen]
 }
 
+const pbkdf2Iter = 600000
+
+var dummyHash = func() string {
+	h, _ := HashPassword("dummy-password-for-timing-equalization")
+	return h
+}()
+
 func HashPassword(pw string) (string, error) {
 	salt := make([]byte, 16)
 	if _, err := rand.Read(salt); err != nil {
 		return "", err
 	}
-	const iter = 210000
+	const iter = pbkdf2Iter
 	h := pbkdf2([]byte(pw), salt, iter, 32)
 	return fmt.Sprintf("pbkdf2$%d$%s$%s", iter, hex.EncodeToString(salt), hex.EncodeToString(h)), nil
 }
@@ -327,6 +374,9 @@ func CheckPassword(hash, pw string) bool {
 	}
 	var iter int
 	fmt.Sscanf(parts[1], "%d", &iter)
+	if iter <= 0 || iter > 1000000 {
+		return false // clamp: a corrupt/imported hash must not hang login forever
+	}
 	salt, err1 := hex.DecodeString(parts[2])
 	want, err2 := hex.DecodeString(parts[3])
 	if err1 != nil || err2 != nil || iter <= 0 {
@@ -358,12 +408,24 @@ func (s *Store) Register(username, email, password string) (*User, error) {
 	if err != nil {
 		return nil, err
 	}
-	first := s.UserCount() == 0
+	// Atomic first-admin claim: count+insert inside ONE transaction holding
+	// the pool's single connection, so two concurrent registrations on a
+	// fresh install cannot both become admin. (Hashing happens BEFORE the
+	// tx precisely so the race window is inside the tx, not before it.)
+	tx, err := s.DB.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	var count int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM users`).Scan(&count); err != nil {
+		return nil, err
+	}
 	isAdmin, canCreate := 0, 0
-	if first {
+	if count == 0 {
 		isAdmin, canCreate = 1, 1 // first account = instance admin (you)
 	}
-	res, err := s.DB.Exec(`INSERT INTO users(username,email,pass_hash,is_admin,can_create_repo) VALUES(?,?,?,?,?)`,
+	res, err := tx.Exec(`INSERT INTO users(username,email,pass_hash,is_admin,can_create_repo) VALUES(?,?,?,?,?)`,
 		username, strings.TrimSpace(email), hash, isAdmin, canCreate)
 	if err != nil {
 		if strings.Contains(err.Error(), "UNIQUE") {
@@ -372,6 +434,9 @@ func (s *Store) Register(username, email, password string) (*User, error) {
 		return nil, err
 	}
 	id, _ := res.LastInsertId()
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
 	return s.UserByID(id)
 }
 
@@ -431,13 +496,19 @@ func (s *Store) UserByUsername(name string) (*User, error) {
 }
 func (s *Store) Authenticate(username, password string) (*User, error) {
 	u, err := s.UserByUsername(username)
-	if err != nil || !CheckPassword(u.PassHash, password) {
+	if err != nil {
+		// Dummy verification so unknown-user logins take the same time as
+		// wrong-password ones (no username enumeration by timing).
+		_ = CheckPassword(dummyHash, password)
+		return nil, ErrNotFound
+	}
+	if !CheckPassword(u.PassHash, password) {
 		return nil, ErrNotFound
 	}
 	return u, nil
 }
 func (s *Store) ListUsers() ([]*User, error) {
-	rows, err := s.DB.Query(`SELECT ` + userCols + ` FROM users ORDER BY id`)
+	rows, err := s.DB.Query(`SELECT ` + userCols + ` FROM users ORDER BY id LIMIT 500`)
 	if err != nil {
 		return nil, err
 	}
@@ -495,17 +566,21 @@ func (s *Store) SessionUser(tok string) (*User, error) {
 	if tok == "" {
 		return nil, ErrNotFound
 	}
-	var uid int64
+	// Single JOIN including expiry (checked in Go; RFC3339 vs SQL now() formats differ).
 	var exp string
-	err := s.DB.QueryRow(`SELECT user_id,expires_at FROM sessions WHERE token_hash=?`, hashToken(tok)).Scan(&uid, &exp)
-	if err != nil {
+	row := s.DB.QueryRow(`SELECT u.id,u.username,u.email,u.display_name,u.bio,u.pass_hash,u.is_admin,u.can_create_repo,u.created_at,s.expires_at FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=?`, hashToken(tok))
+	u := &User{}
+	var isAdmin, canCreate int
+	var created string
+	if err := row.Scan(&u.ID, &u.Username, &u.Email, &u.DisplayName, &u.Bio, &u.PassHash, &isAdmin, &canCreate, &created, &exp); err != nil {
 		return nil, ErrNotFound
 	}
+	u.IsAdmin, u.CanCreateRepo, u.CreatedAt = isAdmin == 1, canCreate == 1, parseTime(created)
 	if parseTime(exp).Before(time.Now()) {
 		_, _ = s.DB.Exec(`DELETE FROM sessions WHERE token_hash=?`, hashToken(tok))
 		return nil, ErrNotFound
 	}
-	return s.UserByID(uid)
+	return u, nil
 }
 func (s *Store) DeleteSession(tok string) error {
 	_, err := s.DB.Exec(`DELETE FROM sessions WHERE token_hash=?`, hashToken(tok))
@@ -513,28 +588,67 @@ func (s *Store) DeleteSession(tok string) error {
 }
 
 func (s *Store) CreateToken(userID int64, name string) (string, error) {
+	return s.CreateTokenScope(userID, name, "write")
+}
+
+func (s *Store) CreateTokenScope(userID int64, name, scope string) (string, error) {
+	if scope != "read" {
+		scope = "write"
+	}
 	b := make([]byte, 24)
 	if _, err := rand.Read(b); err != nil {
 		return "", err
 	}
 	tok := "pf_" + hex.EncodeToString(b)
-	_, err := s.DB.Exec(`INSERT INTO tokens(user_id,name,token_hash) VALUES(?,?,?)`, userID, name, hashToken(tok))
+	exp := time.Now().Add(90 * 24 * time.Hour).UTC().Format(time.RFC3339)
+	_, err := s.DB.Exec(`INSERT INTO tokens(user_id,name,token_hash,scope,expires_at) VALUES(?,?,?,?,?)`, userID, clampText(name, 100), hashToken(tok), scope, exp)
 	return tok, err
 }
-func (s *Store) TokenUser(tok string) (*User, error) {
+
+// TokenAuth resolves a token to (user, scope). Tokens expire after 90 days.
+// last_used is throttled to at most one write per hour (it holds the single
+// SQLite connection hostage on every git request otherwise).
+func (s *Store) TokenAuth(tok string) (*User, string, error) {
 	if tok == "" || !strings.HasPrefix(tok, "pf_") {
-		return nil, ErrNotFound
+		return nil, "", ErrNotFound
 	}
-	var uid int64
-	err := s.DB.QueryRow(`SELECT user_id FROM tokens WHERE token_hash=?`, hashToken(tok)).Scan(&uid)
-	if err != nil {
-		return nil, ErrNotFound
+	row := s.DB.QueryRow(`SELECT u.id,u.username,u.email,u.display_name,u.bio,u.pass_hash,u.is_admin,u.can_create_repo,u.created_at,t.scope,t.expires_at FROM tokens t JOIN users u ON u.id=t.user_id WHERE t.token_hash=?`, hashToken(tok))
+	u := &User{}
+	var isAdmin, canCreate int
+	var created, scope, exp string
+	if err := row.Scan(&u.ID, &u.Username, &u.Email, &u.DisplayName, &u.Bio, &u.PassHash, &isAdmin, &canCreate, &created, &scope, &exp); err != nil {
+		return nil, "", ErrNotFound
 	}
-	_, _ = s.DB.Exec(`UPDATE tokens SET last_used=datetime('now') WHERE token_hash=?`, hashToken(tok))
-	return s.UserByID(uid)
+	u.IsAdmin, u.CanCreateRepo, u.CreatedAt = isAdmin == 1, canCreate == 1, parseTime(created)
+	if exp != "" && parseTime(exp).Before(time.Now()) {
+		return nil, "", ErrNotFound
+	}
+	if scope == "" {
+		scope = "write" // pre-migration tokens
+	}
+	_, _ = s.DB.Exec(`UPDATE tokens SET last_used=datetime('now') WHERE token_hash=? AND (last_used IS NULL OR last_used < datetime('now','-1 hour'))`, hashToken(tok))
+	return u, scope, nil
+}
+
+func (s *Store) TokenUser(tok string) (*User, error) {
+	u, _, err := s.TokenAuth(tok)
+	return u, err
+}
+
+func (s *Store) RevokeAllTokens(userID int64) error {
+	_, err := s.DB.Exec(`DELETE FROM tokens WHERE user_id=?`, userID)
+	return err
+}
+func (s *Store) RevokeAllSessions(userID int64, exceptPlainToken string) error {
+	if exceptPlainToken != "" {
+		_, err := s.DB.Exec(`DELETE FROM sessions WHERE user_id=? AND token_hash<>?`, userID, hashToken(exceptPlainToken))
+		return err
+	}
+	_, err := s.DB.Exec(`DELETE FROM sessions WHERE user_id=?`, userID)
+	return err
 }
 func (s *Store) ListTokens(userID int64) ([]*Token, error) {
-	rows, err := s.DB.Query(`SELECT id,user_id,name,created_at,last_used FROM tokens WHERE user_id=? ORDER BY id DESC`, userID)
+	rows, err := s.DB.Query(`SELECT id,user_id,name,scope,expires_at,created_at,last_used FROM tokens WHERE user_id=? ORDER BY id DESC LIMIT 100`, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -542,10 +656,13 @@ func (s *Store) ListTokens(userID int64) ([]*Token, error) {
 	var out []*Token
 	for rows.Next() {
 		t := &Token{}
-		var c string
+		var c, exp string
 		var last sql.NullString
-		if err := rows.Scan(&t.ID, &t.UserID, &t.Name, &c, &last); err != nil {
+		if err := rows.Scan(&t.ID, &t.UserID, &t.Name, &t.Scope, &exp, &c, &last); err != nil {
 			return nil, err
+		}
+		if exp != "" {
+			t.ExpiresAt = parseTime(exp)
 		}
 		t.CreatedAt = parseTime(c)
 		if last.Valid {
@@ -562,12 +679,14 @@ func (s *Store) RevokeToken(userID, tokenID int64) error {
 }
 
 // AuthForGit accepts (username, password-or-token) as git clients send it.
+// A token in the password field must belong to the named username (when one
+// is present) — tokens in the username field are NOT accepted any more.
 func (s *Store) AuthForGit(username, secret string) (*User, error) {
-	if u, err := s.TokenUser(secret); err == nil {
-		return u, nil
-	}
-	if u, err := s.TokenUser(username); err == nil {
-		return u, nil
+	if u, _, err := s.TokenAuth(secret); err == nil {
+		if username == "" || strings.EqualFold(username, u.Username) {
+			return u, nil
+		}
+		return nil, ErrNotFound
 	}
 	if username != "" && secret != "" {
 		if u, err := s.Authenticate(username, secret); err == nil {
@@ -575,6 +694,21 @@ func (s *Store) AuthForGit(username, secret string) (*User, error) {
 		}
 	}
 	return nil, ErrNotFound
+}
+
+func (s *Store) AuthScopeForGit(username, secret string) (*User, string, error) {
+	if u, scope, err := s.TokenAuth(secret); err == nil {
+		if username == "" || strings.EqualFold(username, u.Username) {
+			return u, scope, nil
+		}
+		return nil, "", ErrNotFound
+	}
+	if username != "" && secret != "" {
+		if u, err := s.Authenticate(username, secret); err == nil {
+			return u, "write", nil
+		}
+	}
+	return nil, "", ErrNotFound
 }
 
 // ---------- settings ----------
@@ -620,6 +754,16 @@ func (s *Store) OrgByName(name string) (*Org, error) {
 	o.CreatedAt = parseTime(c)
 	return o, nil
 }
+func (s *Store) OrgByID(id int64) (*Org, error) {
+	o := &Org{}
+	var c string
+	err := s.DB.QueryRow(`SELECT id,name,creator_id,created_at FROM orgs WHERE id=?`, id).Scan(&o.ID, &o.Name, &o.CreatorID, &c)
+	if err != nil {
+		return nil, ErrNotFound
+	}
+	o.CreatedAt = parseTime(c)
+	return o, nil
+}
 func (s *Store) OrgRole(orgID, userID int64) string {
 	var r string
 	_ = s.DB.QueryRow(`SELECT role FROM org_members WHERE org_id=? AND user_id=?`, orgID, userID).Scan(&r)
@@ -633,7 +777,7 @@ func (s *Store) AddOrgMember(orgID, userID int64, role string) error {
 	return err
 }
 func (s *Store) ListOrgMembers(orgID int64) ([]*User, []*string, error) {
-	rows, err := s.DB.Query(`SELECT u.id,u.username,u.email,u.display_name,u.bio,u.pass_hash,u.is_admin,u.can_create_repo,u.created_at,m.role FROM org_members m JOIN users u ON u.id=m.user_id WHERE m.org_id=? ORDER BY u.username`, orgID)
+	rows, err := s.DB.Query(`SELECT u.id,u.username,u.email,u.display_name,u.bio,u.pass_hash,u.is_admin,u.can_create_repo,u.created_at,m.role FROM org_members m JOIN users u ON u.id=m.user_id WHERE m.org_id=? ORDER BY u.username LIMIT 500`, orgID)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -655,7 +799,7 @@ func (s *Store) ListOrgMembers(orgID int64) ([]*User, []*string, error) {
 	return users, roles, rows.Err()
 }
 func (s *Store) OrgsForUser(userID int64) ([]*Org, error) {
-	rows, err := s.DB.Query(`SELECT o.id,o.name,o.creator_id,o.created_at FROM orgs o JOIN org_members m ON m.org_id=o.id WHERE m.user_id=? ORDER BY o.name`, userID)
+	rows, err := s.DB.Query(`SELECT o.id,o.name,o.creator_id,o.created_at FROM orgs o JOIN org_members m ON m.org_id=o.id WHERE m.user_id=? ORDER BY o.name LIMIT 100`, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -702,11 +846,18 @@ func scanRepo(sc interface{ Scan(...any) error }) (*Repo, error) {
 
 func (s *Store) CreateRepo(ownerKind string, ownerID int64, name, desc, vis string, forkFrom *int64) (*Repo, error) {
 	name = strings.TrimSpace(name)
-	if name == "" || desc == "" && false {
+	desc = clampText(strings.TrimSpace(desc), 500)
+	if name == "" {
 		return nil, ErrValidation
 	}
-	if vis != "private" {
-		vis = "public"
+	if ownerID <= 0 || (ownerKind != "user" && ownerKind != "org") {
+		return nil, ErrValidation
+	}
+	if vis == "" {
+		vis = "public" // explicit default for create (callers validate when they accept user input)
+	}
+	if vis != "private" && vis != "public" {
+		return nil, ErrValidation // fail closed on typos like "Private"
 	}
 	var res sql.Result
 	var err error
@@ -733,11 +884,24 @@ func (s *Store) RepoByID(id int64) (*Repo, error) {
 }
 func (s *Store) RepoByOwnerName(owner, name string) (*Repo, error) {
 	name = strings.TrimSuffix(name, ".git")
-	r, err := scanRepo(s.DB.QueryRow(`SELECT `+repoCols+repoJoin+` WHERE (u.username=? COLLATE NOCASE OR o.name=? COLLATE NOCASE) AND r.name=? COLLATE NOCASE`, owner, owner, name))
-	if err != nil {
-		return nil, ErrNotFound
+	// Indexed two-step lookup (was: OR-join scan on every git request).
+	// 1) user owner
+	var uid int64
+	if err := s.DB.QueryRow(`SELECT id FROM users WHERE username=? COLLATE NOCASE`, owner).Scan(&uid); err == nil {
+		r, err := scanRepo(s.DB.QueryRow(`SELECT `+repoCols+repoJoin+` WHERE r.owner_kind='user' AND r.owner_id=? AND r.name=? COLLATE NOCASE`, uid, name))
+		if err == nil {
+			return r, nil
+		}
 	}
-	return r, nil
+	// 2) org owner
+	var oid int64
+	if err := s.DB.QueryRow(`SELECT id FROM orgs WHERE name=? COLLATE NOCASE`, owner).Scan(&oid); err == nil {
+		r, err := scanRepo(s.DB.QueryRow(`SELECT `+repoCols+repoJoin+` WHERE r.owner_kind='org' AND r.owner_id=? AND r.name=? COLLATE NOCASE`, oid, name))
+		if err == nil {
+			return r, nil
+		}
+	}
+	return nil, ErrNotFound
 }
 func (s *Store) listRepos(query string, args ...any) ([]*Repo, error) {
 	rows, err := s.DB.Query(query, args...)
@@ -762,18 +926,19 @@ func (s *Store) ListPublicRepos(limit int) ([]*Repo, error) {
 	return s.listRepos(`SELECT `+repoCols+repoJoin+` WHERE r.visibility='public' ORDER BY r.updated_at DESC LIMIT ?`, limit)
 }
 func (s *Store) SearchRepos(q string, limit int) ([]*Repo, error) {
+	limit = clampLimit(limit, 50, 100)
 	like := "%" + q + "%"
 	return s.listRepos(`SELECT `+repoCols+repoJoin+` WHERE r.visibility='public' AND (r.name LIKE ? OR r.description LIKE ?) ORDER BY r.updated_at DESC LIMIT ?`, like, like, limit)
 }
 func (s *Store) ReposByOwnerName(owner string) ([]*Repo, error) {
-	return s.listRepos(`SELECT `+repoCols+repoJoin+` WHERE (u.username=? COLLATE NOCASE OR o.name=? COLLATE NOCASE) ORDER BY r.name`, owner, owner)
+	return s.listRepos(`SELECT `+repoCols+repoJoin+` WHERE (u.username=? COLLATE NOCASE OR o.name=? COLLATE NOCASE) ORDER BY r.name LIMIT 200`, owner, owner)
 }
 func (s *Store) ReposForUser(userID int64) ([]*Repo, error) {
-	own, err := s.listRepos(`SELECT `+repoCols+repoJoin+` WHERE (r.owner_kind='user' AND r.owner_id=?) OR r.id IN (SELECT repo_id FROM collaborators WHERE user_id=?) ORDER BY r.updated_at DESC`, userID, userID)
+	own, err := s.listRepos(`SELECT `+repoCols+repoJoin+` WHERE (r.owner_kind='user' AND r.owner_id=?) OR r.id IN (SELECT repo_id FROM collaborators WHERE user_id=?) ORDER BY r.updated_at DESC LIMIT 200`, userID, userID)
 	if err != nil {
 		return nil, err
 	}
-	orgRepos, err := s.listRepos(`SELECT `+repoCols+repoJoin+` WHERE r.owner_kind='org' AND r.owner_id IN (SELECT org_id FROM org_members WHERE user_id=?) ORDER BY r.updated_at DESC`, userID)
+	orgRepos, err := s.listRepos(`SELECT `+repoCols+repoJoin+` WHERE r.owner_kind='org' AND r.owner_id IN (SELECT org_id FROM org_members WHERE user_id=?) ORDER BY r.updated_at DESC LIMIT 200`, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -790,13 +955,13 @@ func (s *Store) ReposForUser(userID int64) ([]*Repo, error) {
 	return out, nil
 }
 func (s *Store) StarredRepos(userID int64) ([]*Repo, error) {
-	return s.listRepos(`SELECT `+repoCols+repoJoin+` WHERE r.id IN (SELECT repo_id FROM stars WHERE user_id=?) ORDER BY r.updated_at DESC`, userID)
+	return s.listRepos(`SELECT `+repoCols+repoJoin+` WHERE r.id IN (SELECT repo_id FROM stars WHERE user_id=?) ORDER BY r.updated_at DESC LIMIT 200`, userID)
 }
 func (s *Store) UpdateRepo(id int64, desc, vis, defBranch string) error {
-	if vis != "private" {
-		vis = "public"
+	if vis != "private" && vis != "public" {
+		return ErrValidation
 	}
-	_, err := s.DB.Exec(`UPDATE repos SET description=?,visibility=?,default_branch=?,updated_at=datetime('now') WHERE id=?`, desc, vis, defBranch, id)
+	_, err := s.DB.Exec(`UPDATE repos SET description=?,visibility=?,default_branch=?,updated_at=datetime('now') WHERE id=?`, clampText(desc, 500), vis, clampText(defBranch, 200), id)
 	return err
 }
 func (s *Store) TouchRepo(id int64) error {
@@ -837,7 +1002,7 @@ func (s *Store) RemoveCollaborator(repoID, userID int64) error {
 	return err
 }
 func (s *Store) ListCollaborators(repoID int64) ([]*User, []string, error) {
-	rows, err := s.DB.Query(`SELECT u.id,u.username,u.email,u.display_name,u.bio,u.pass_hash,u.is_admin,u.can_create_repo,u.created_at,c.permission FROM collaborators c JOIN users u ON u.id=c.user_id WHERE c.repo_id=? ORDER BY u.username`, repoID)
+	rows, err := s.DB.Query(`SELECT u.id,u.username,u.email,u.display_name,u.bio,u.pass_hash,u.is_admin,u.can_create_repo,u.created_at,c.permission FROM collaborators c JOIN users u ON u.id=c.user_id WHERE c.repo_id=? ORDER BY u.username LIMIT 200`, repoID)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -943,13 +1108,14 @@ func (s *Store) IssueByNumber(repoID, num int64) (*Issue, error) {
 	return i, nil
 }
 func (s *Store) ListIssues(repoID int64, state string) ([]*Issue, error) {
-	q := `SELECT i.id,i.repo_id,i.number,i.author_id,COALESCE(us.username,''),i.title,i.body,i.state,i.created_at,i.updated_at FROM issues i LEFT JOIN users us ON us.id=i.author_id WHERE i.repo_id=?`
+	// List view omits body (detail view fetches it) to keep heap bounded.
+	q := `SELECT i.id,i.repo_id,i.number,i.author_id,COALESCE(us.username,''),i.title,'',i.state,i.created_at,i.updated_at FROM issues i LEFT JOIN users us ON us.id=i.author_id WHERE i.repo_id=?`
 	args := []any{repoID}
 	if state == "open" || state == "closed" {
 		q += ` AND i.state=?`
 		args = append(args, state)
 	}
-	q += ` ORDER BY i.number DESC`
+	q += ` ORDER BY i.number DESC LIMIT 200`
 	rows, err := s.DB.Query(q, args...)
 	if err != nil {
 		return nil, err
@@ -976,7 +1142,7 @@ func (s *Store) CreateComment(targetType string, targetID, authorID int64, body 
 	return err
 }
 func (s *Store) ListComments(targetType string, targetID int64) ([]*Comment, error) {
-	rows, err := s.DB.Query(`SELECT c.id,c.target_type,c.target_id,c.author_id,COALESCE(u.username,''),c.body,c.created_at FROM comments c LEFT JOIN users u ON u.id=c.author_id WHERE c.target_type=? AND c.target_id=? ORDER BY c.id`, targetType, targetID)
+	rows, err := s.DB.Query(`SELECT c.id,c.target_type,c.target_id,c.author_id,COALESCE(u.username,''),c.body,c.created_at FROM comments c LEFT JOIN users u ON u.id=c.author_id WHERE c.target_type=? AND c.target_id=? ORDER BY c.id LIMIT 500`, targetType, targetID)
 	if err != nil {
 		return nil, err
 	}
@@ -1007,7 +1173,7 @@ func (s *Store) CreatePull(repoID, sourceRepoID int64, sourceBranch, targetBranc
 		return nil, err
 	}
 	res, err := tx.Exec(`INSERT INTO pulls(repo_id,number,source_repo_id,source_branch,target_branch,author_id,title,body) VALUES(?,?,?,?,?,?,?,?)`,
-		repoID, num, sourceRepoID, sourceBranch, targetBranch, authorID, title, body)
+		repoID, num, sourceRepoID, sourceBranch, targetBranch, authorID, clampText(title, 200), clampText(body, 65536))
 	if err != nil {
 		return nil, err
 	}
@@ -1068,7 +1234,7 @@ func (s *Store) ListPulls(repoID int64, state string) ([]*Pull, error) {
 		q += ` AND p.state=?`
 		args = append(args, state)
 	}
-	q += ` ORDER BY p.number DESC`
+	q += ` ORDER BY p.number DESC LIMIT 200`
 	rows, err := s.DB.Query(q, args...)
 	if err != nil {
 		return nil, err
@@ -1088,6 +1254,26 @@ func (s *Store) SetPullState(id int64, state string) error {
 	_, err := s.DB.Exec(`UPDATE pulls SET state=?,updated_at=datetime('now') WHERE id=?`, state, id)
 	return err
 }
+func (s *Store) HasOpenPull(repoID, sourceRepoID int64, sourceBranch, targetBranch string) bool {
+	var n int
+	_ = s.DB.QueryRow(`SELECT COUNT(*) FROM pulls WHERE repo_id=? AND source_repo_id=? AND source_branch=? AND target_branch=? AND state='open'`, repoID, sourceRepoID, sourceBranch, targetBranch).Scan(&n)
+	return n > 0
+}
+func (s *Store) HasOpenPullForBranch(repoID int64, branch string, asSourceRepo bool) bool {
+	var n int
+	if asSourceRepo {
+		_ = s.DB.QueryRow(`SELECT COUNT(*) FROM pulls WHERE source_repo_id=? AND source_branch=? AND state='open'`, repoID, branch).Scan(&n)
+	} else {
+		_ = s.DB.QueryRow(`SELECT COUNT(*) FROM pulls WHERE repo_id=? AND target_branch=? AND state='open'`, repoID, branch).Scan(&n)
+	}
+	return n > 0
+}
+func (s *Store) IssueCounts(repoID int64) (open, closed int) {
+	_ = s.DB.QueryRow(`SELECT COUNT(*) FROM issues WHERE repo_id=? AND state='open'`, repoID).Scan(&open)
+	_ = s.DB.QueryRow(`SELECT COUNT(*) FROM issues WHERE repo_id=? AND state='closed'`, repoID).Scan(&closed)
+	return
+}
+
 func (s *Store) SetPullMerged(id, mergedBy int64, commit string) error {
 	_, err := s.DB.Exec(`UPDATE pulls SET state='merged',merged_by=?,merge_commit=?,merged_at=datetime('now'),updated_at=datetime('now') WHERE id=?`, mergedBy, commit, id)
 	return err
@@ -1111,7 +1297,7 @@ func (s *Store) CreateRelease(repoID, authorID int64, tag, name, notes string) (
 	return r, nil
 }
 func (s *Store) ListReleases(repoID int64) ([]*Release, error) {
-	rows, err := s.DB.Query(`SELECT r.id,r.repo_id,r.tag,r.name,r.notes,r.author_id,COALESCE(u.username,''),r.created_at FROM releases r LEFT JOIN users u ON u.id=r.author_id WHERE r.repo_id=? ORDER BY r.id DESC`, repoID)
+	rows, err := s.DB.Query(`SELECT r.id,r.repo_id,r.tag,r.name,r.notes,r.author_id,COALESCE(u.username,''),r.created_at FROM releases r LEFT JOIN users u ON u.id=r.author_id WHERE r.repo_id=? ORDER BY r.id DESC LIMIT 100`, repoID)
 	if err != nil {
 		return nil, err
 	}
@@ -1137,7 +1323,7 @@ func (s *Store) CreateWebhook(repoID int64, url, secret, events string) error {
 	return err
 }
 func (s *Store) ListWebhooks(repoID int64) ([]*Webhook, error) {
-	rows, err := s.DB.Query(`SELECT id,repo_id,url,secret,events,active,created_at FROM webhooks WHERE repo_id=? ORDER BY id DESC`, repoID)
+	rows, err := s.DB.Query(`SELECT id,repo_id,url,secret,events,active,created_at FROM webhooks WHERE repo_id=? ORDER BY id DESC LIMIT 100`, repoID)
 	if err != nil {
 		return nil, err
 	}
@@ -1156,8 +1342,8 @@ func (s *Store) ListWebhooks(repoID int64) ([]*Webhook, error) {
 	}
 	return out, rows.Err()
 }
-func (s *Store) DeleteWebhook(id int64) error {
-	_, err := s.DB.Exec(`DELETE FROM webhooks WHERE id=?`, id)
+func (s *Store) DeleteWebhook(repoID, id int64) error {
+	_, err := s.DB.Exec(`DELETE FROM webhooks WHERE id=? AND repo_id=?`, id, repoID)
 	return err
 }
 func (s *Store) RepoStats() (users, repos int) {

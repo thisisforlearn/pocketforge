@@ -2,7 +2,7 @@
 {{template "repohead" .}}
 {{template "repotabs" .}}
 {{with .Repo}}
-{{if $.IsFork}}<p class="small muted">Forked from <a href="/{{$.ForkSourceOwner}}/{{$.ForkSourceName}}">{{$.ForkSourceOwner}}/{{$.ForkSourceName}}</a></p>{{end}}
+{{if and $.IsFork $.ForkSourceOwner}}<p class="small muted">Forked from <a href="/{{$.ForkSourceOwner}}/{{$.ForkSourceName}}">{{$.ForkSourceOwner}}/{{$.ForkSourceName}}</a></p>{{end}}
 {{end}}
 {{if .IsEmpty}}
 <div class="card">
@@ -24,13 +24,13 @@ git push -u origin main</pre></div>
 </div>
 
 {{if .Subpath}}<div class="crumbs" style="margin-bottom:10px">
-<a href="/{{.Repo.OwnerName}}/{{.Repo.Name}}">{{.Repo.Name}}</a> / {{range $i,$p := splitPath .Subpath}}<span class="faint">/</span> {{$p}}{{end}}
+<a href="/{{.Repo.OwnerName}}/{{.Repo.Name}}">{{.Repo.Name}}</a> / {{range $i,$c := .Crumbs}}{{if $i}}<span class="faint">/</span> {{end}}<a href="/{{$.Repo.OwnerName}}/{{$.Repo.Name}}/src/{{$.Branch}}/{{$c.Path}}">{{$c.Name}}</a>{{end}}
 </div>{{end}}
 
 {{if .TreeError}}<div class="errbox">{{.TreeError}}</div>{{end}}
 <div class="filewrap">
 <table class="filelist" aria-label="Files">
-{{if .Subpath}}<tr><td class="ic">↩</td><td><a href="/{{.Repo.OwnerName}}/{{.Repo.Name}}/src/{{.Branch}}">..</a></td><td></td><td class="sz"></td></tr>{{end}}
+{{if .Subpath}}<tr><td class="ic">↩</td><td><a href="/{{.Repo.OwnerName}}/{{.Repo.Name}}/src/{{.Branch}}{{if .ParentPath}}/{{.ParentPath}}{{end}}">..</a></td><td></td><td class="sz"></td></tr>{{end}}
 {{range .Entries}}<tr><td class="ic">{{if eq .Type "tree"}}📁{{else}}📄{{end}}</td>
 <td>{{if eq .Type "tree"}}<a href="/{{$.Repo.OwnerName}}/{{$.Repo.Name}}/src/{{$.Branch}}/{{if $.Subpath}}{{$.Subpath}}/{{end}}{{.Name}}">{{.Name}}/</a>{{else}}<a href="/{{$.Repo.OwnerName}}/{{$.Repo.Name}}/blob/{{$.Branch}}/{{if $.Subpath}}{{$.Subpath}}/{{end}}{{.Name}}">{{.Name}}</a>{{end}}</td>
 <td class="mono small faint">{{sha7 .Sha}}</td><td class="sz">{{if ge .Size 0}}{{bytes .Size}}{{end}}</td></tr>
@@ -39,8 +39,8 @@ git push -u origin main</pre></div>
 </table></div>
 
 <div class="card clonebox" style="margin-top:14px">
-<label class="small muted" style="flex-basis:100%">Clone / push URL (HTTPS + token)</label>
-<input class="mono" readonly id="cloneurl" value="http://{{.CloneHost}}/{{.Repo.OwnerName}}/{{.Repo.Name}}.git">
+<label class="small muted" style="flex-basis:100%">Clone / push URL (token auth)</label>
+<input class="mono" readonly id="cloneurl" value="{{.CloneURL}}">
 <button class="btn small" type="button" onclick="var i=document.getElementById('cloneurl');i.select();navigator.clipboard&&navigator.clipboard.writeText(i.value);this.textContent='Copied'">Copy</button>
 <a class="btn small" href="/{{.Repo.OwnerName}}/{{.Repo.Name}}/archive/{{.Branch}}.tar.gz">↓ .tar.gz</a>
 <a class="btn small" href="/{{.Repo.OwnerName}}/{{.Repo.Name}}/archive/{{.Branch}}.zip">↓ .zip</a>

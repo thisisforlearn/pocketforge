@@ -95,11 +95,11 @@ func registerUser(t *testing.T, c *http.Client, base, username, password string)
 	}
 }
 
-func makeToken(t *testing.T, c *http.Client, base string) string {
+func makeToken(t *testing.T, c *http.Client, base string, password string) string {
 	t.Helper()
 	csrf := getCSRF(t, c, base+"/settings")
 	_, body := postForm(t, c, base+"/settings", url.Values{
-		"csrf": {csrf}, "action": {"token"}, "name": {"test-token"},
+		"csrf": {csrf}, "action": {"token"}, "name": {"test-token"}, "current_password": {password}, "scope": {"write"},
 	})
 	m := regexp.MustCompile(`pf_[a-f0-9]{48}`).FindString(body)
 	if m == "" {
@@ -156,7 +156,7 @@ func TestEndToEndGitFlow(t *testing.T) {
 	if err != nil || !adminUser.IsAdmin {
 		t.Fatalf("first user should be admin: %+v err=%v", adminUser, err)
 	}
-	token := makeToken(t, admin, base)
+	token := makeToken(t, admin, base, "correct-horse-1")
 
 	// create public repo demo (no init, we push real content)
 	csrf := getCSRF(t, admin, base+"/new")
@@ -190,7 +190,7 @@ func TestEndToEndGitFlow(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(badDir, "x.txt"), []byte("x\n"), 0o644)
 	runGitCmd(t, badDir, nil, "add", ".")
 	runGitCmd(t, badDir, nil, "commit", "-m", "x")
-	cmd := exec.Command("git", "push", plainURL(base, "vaibhav", "demo"), "main")
+	cmd := exec.Command("git", "-c", "credential.helper=", "push", plainURL(base, "vaibhav", "demo"), "main")
 	cmd.Dir = badDir
 	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
 	if out, err := cmd.CombinedOutput(); err == nil {
@@ -204,7 +204,7 @@ func TestEndToEndGitFlow(t *testing.T) {
 	if bobUser.CanCreateRepo {
 		t.Fatalf("bob should NOT have can_create by default")
 	}
-	bobToken := makeToken(t, bob, base)
+	bobToken := makeToken(t, bob, base, "bob-password-9")
 
 	csrf = getCSRF(t, bob, base+"/vaibhav/demo/fork")
 	resp, body := postForm(t, bob, base+"/vaibhav/demo/fork", url.Values{
@@ -305,8 +305,13 @@ func TestEndToEndGitFlow(t *testing.T) {
 	if resp2.StatusCode != 404 {
 		t.Fatalf("anon private repo page status=%d want 404", resp2.StatusCode)
 	}
+	if sr, err := st.RepoByOwnerName("vaibhav", "secret"); err != nil || sr.Visibility != "private" {
+		t.Fatalf("secret repo not created private: %+v err=%v", sr, err)
+	}
 	secretClone := filepath.Join(t.TempDir(), "secretclone")
-	cmd = exec.Command("git", "clone", "--quiet", plainURL(base, "vaibhav", "secret"), secretClone)
+	// credential.helper= : never let a local credential manager supply the
+	// token saved from earlier pushes in this same test (non-deterministic).
+	cmd = exec.Command("git", "-c", "credential.helper=", "clone", "--quiet", plainURL(base, "vaibhav", "secret"), secretClone)
 	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
 	if out, err := cmd.CombinedOutput(); err == nil {
 		t.Fatalf("anon clone of private repo unexpectedly succeeded:\n%s", out)
@@ -341,7 +346,7 @@ func TestChunkedPushWiring(t *testing.T) {
 	defer st.DB.Close()
 	srv, err := New(Config{
 		SiteName: "PocketForgeTest", DataDir: dir, ReposDir: repos, Version: "test",
-		MaxPushBytes: 1024 << 20, PushChunkBytes: 1024, PartBytes: 256,
+		MaxPushBytes: 1024 << 20, PushChunkBytes: 1024, PartBytes: 256, DirectPushMaxBytes: 256,
 	}, st)
 	if err != nil {
 		t.Fatal(err)
@@ -352,7 +357,7 @@ func TestChunkedPushWiring(t *testing.T) {
 
 	admin := newClient(t)
 	registerUser(t, admin, base, "vaibhav", "correct-horse-1")
-	token := makeToken(t, admin, base)
+	token := makeToken(t, admin, base, "correct-horse-1")
 	csrf := getCSRF(t, admin, base+"/new")
 	resp, _ := postForm(t, admin, base+"/new", url.Values{
 		"csrf": {csrf}, "name": {"big"}, "visibility": {"public"},

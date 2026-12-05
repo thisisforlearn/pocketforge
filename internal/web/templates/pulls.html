@@ -13,6 +13,6 @@
 {{if .Pulls}}<div class="card" style="padding:4px 14px">
 {{range .Pulls}}<div class="listrow"><span>{{if eq .State "open"}}🟢{{else if eq .State "merged"}}🟣{{else}}🔴{{end}}</span>
 <div class="grow"><a class="titlelink" href="/{{$.Repo.OwnerName}}/{{$.Repo.Name}}/pulls/{{.Number}}">#{{.Number}} {{.Title}}</a>
-<div class="small faint">@{{.Author}} wants to merge <span class="mono">{{.SourceBranch}}</span> → <span class="mono">{{.TargetBranch}}</span> · {{.State}} · {{date .CreatedAt}}</div></div></div>{{end}}
+<div class="small faint">@{{.Author}} wants to merge <span class="mono">{{if .SourceOwner}}{{.SourceOwner}}:{{end}}{{.SourceBranch}}</span> → <span class="mono">{{.TargetBranch}}</span> · {{.State}} · {{date .CreatedAt}}</div></div></div>{{end}}
 </div>{{else}}<div class="card empty">No pull requests in this state.</div>{{end}}
 {{template "foot" .}}

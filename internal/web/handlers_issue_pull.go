@@ -48,8 +48,9 @@ func (s *Server) handleExplore(w http.ResponseWriter, r *http.Request) {
 }
 
 type codeHit struct {
-	Repo  *store.Repo
-	Files []string
+	Repo   *store.Repo
+	Branch string
+	Files  []string
 }
 
 func (s *Server) searchCode(r *http.Request, q string) []codeHit {
@@ -93,7 +94,7 @@ func (s *Server) searchCode(r *http.Request, q string) []codeHit {
 			}
 		}
 		if len(files) > 0 {
-			hits = append(hits, codeHit{Repo: repo, Files: files})
+			hits = append(hits, codeHit{Repo: repo, Branch: branch, Files: files})
 		}
 	}
 	return hits
@@ -138,16 +139,9 @@ func (s *Server) handleIssues(w http.ResponseWriter, r *http.Request, owner, nam
 			state = "open"
 		}
 		issues, _ := s.store.ListIssues(repo.ID, state)
-		allIssues, _ := s.store.ListIssues(repo.ID, "all")
-		openCount, closedCount := 0, 0
-		for _, i := range allIssues {
-			if i.State == "open" {
-				openCount++
-			} else {
-				closedCount++
-			}
-		}
+		openCount, closedCount := s.store.IssueCounts(repo.ID)
 		data := s.repoViewData(repo, u)
+		data["Tab"] = "issues"
 		data["Title"] = "Issues · " + repo.OwnerName + "/" + repo.Name
 		data["Issues"] = issues
 		data["StateFilter"] = state
@@ -180,19 +174,27 @@ func (s *Server) handleIssues(w http.ResponseWriter, r *http.Request, owner, nam
 		case "comment":
 			body := strings.TrimSpace(r.FormValue("body"))
 			if body != "" {
-				_ = s.store.CreateComment("issue", issue.ID, u.ID, body)
+				if err := s.store.CreateComment("issue", issue.ID, u.ID, body); err != nil {
+					log.Printf("issue comment failed: %v", err)
+					redirect(w, r, fmt.Sprintf("/%s/%s/issues/%d?err=Could+not+post+comment", repo.OwnerName, repo.Name, issue.Number))
+					return
+				}
 			}
 			redirect(w, r, fmt.Sprintf("/%s/%s/issues/%d#comments", repo.OwnerName, repo.Name, issue.Number))
 			return
 		case "close":
 			if u.ID == issue.AuthorID || s.store.CanWrite(repo, u) {
-				_ = s.store.SetIssueState(issue.ID, "closed")
+				if err := s.store.SetIssueState(issue.ID, "closed"); err != nil {
+					log.Printf("issue close failed: %v", err)
+				}
 			}
 			redirect(w, r, fmt.Sprintf("/%s/%s/issues/%d", repo.OwnerName, repo.Name, issue.Number))
 			return
 		case "reopen":
 			if u.ID == issue.AuthorID || s.store.CanWrite(repo, u) {
-				_ = s.store.SetIssueState(issue.ID, "open")
+				if err := s.store.SetIssueState(issue.ID, "open"); err != nil {
+					log.Printf("issue reopen failed: %v", err)
+				}
 			}
 			redirect(w, r, fmt.Sprintf("/%s/%s/issues/%d", repo.OwnerName, repo.Name, issue.Number))
 			return
@@ -200,6 +202,7 @@ func (s *Server) handleIssues(w http.ResponseWriter, r *http.Request, owner, nam
 	}
 	comments, _ := s.store.ListComments("issue", issue.ID)
 	data := s.repoViewData(repo, u)
+	data["Tab"] = "issues"
 	data["Title"] = fmt.Sprintf("#%d %s · %s/%s", issue.Number, issue.Title, repo.OwnerName, repo.Name)
 	data["Issue"] = issue
 	data["Comments"] = comments
@@ -254,6 +257,7 @@ func (s *Server) handlePulls(w http.ResponseWriter, r *http.Request, owner, name
 			}
 		}
 		data := s.repoViewData(repo, u)
+		data["Tab"] = "pulls"
 		data["Title"] = "Pull requests · " + repo.OwnerName + "/" + repo.Name
 		data["Pulls"] = pulls
 		data["StateFilter"] = state
@@ -282,6 +286,7 @@ func (s *Server) handlePulls(w http.ResponseWriter, r *http.Request, owner, name
 	bare := s.BarePath(repo)
 	sourceBare := bare
 	sameRepo := pull.SourceRepoID == repo.ID
+	headMissing := false
 	if !sameRepo {
 		if srcRepo, err := s.store.RepoByID(pull.SourceRepoID); err == nil {
 			sourceBare = s.BarePath(srcRepo)
@@ -291,22 +296,50 @@ func (s *Server) handlePulls(w http.ResponseWriter, r *http.Request, owner, name
 			if pull.SourceName == "" {
 				pull.SourceName = srcRepo.Name
 			}
+		} else {
+			headMissing = true
 		}
 	}
-	// ensure head ref in target for diff/merge
-	headRef := "refs/heads/" + pull.SourceBranch
-	if pull.State == "open" || pull.State == "closed" {
-		if ref, err := gitops.EnsurePRRef(bare, sourceBare, pull.SourceBranch, sameRepo); err == nil {
+	// Per-PR head ref (refs/pf/pr-<n>) — never a single global mutable ref.
+	headRef := ""
+	headSha := ""
+	if pull.State == "merged" && pull.MergeCommit != "" {
+		// Diff (parent..merge) is computed after the data map exists,
+		// never from a same-named live branch in the target repo.
+		headRef = pull.MergeCommit
+	} else if pull.State == "open" || pull.State == "closed" {
+		if ref, err := gitops.EnsurePRRefN(bare, sourceBare, pull.SourceBranch, sameRepo, pull.Number); err == nil {
 			headRef = ref
+			if sha, err := gitops.ResolveRef(bare, ref); err == nil {
+				headSha = sha
+			}
+		} else {
+			headMissing = true
+			log.Printf("PR #%d head ensure failed: %v", pull.Number, err)
 		}
 	}
 	data := s.repoViewData(repo, u)
+	data["Tab"] = "pulls"
 	data["Title"] = fmt.Sprintf("#%d %s · %s/%s", pull.Number, pull.Title, repo.OwnerName, repo.Name)
 	data["Pull"] = pull
 	data["CanWrite"] = s.store.CanWrite(repo, u)
 	data["SameRepo"] = sameRepo
 	data["HeadRef"] = headRef
-	if headRef != "" {
+	data["HeadSha"] = headSha
+	data["HeadMissing"] = headMissing
+	if pull.State == "merged" && pull.MergeCommit != "" {
+		base := emptyTreeHash
+		if mc, _, err := gitops.CommitInfo(bare, pull.MergeCommit); err == nil && mc.Parents != "" {
+			base = strings.Fields(mc.Parents)[0]
+		}
+		if stat, err := gitops.DiffStat(bare, base, pull.MergeCommit); err == nil {
+			data["DiffStat"] = stat
+		}
+		if diff, trunc, err := gitops.DiffBetween(bare, base, pull.MergeCommit, 256<<10); err == nil {
+			data["Diff"] = diff
+			data["DiffTruncated"] = trunc
+		}
+	} else if headRef != "" {
 		if stat, err := gitops.DiffStat(bare, pull.TargetBranch, headRef); err == nil {
 			data["DiffStat"] = stat
 		}
@@ -338,13 +371,17 @@ func (s *Server) handlePullAction(w http.ResponseWriter, r *http.Request, repo *
 	case "comment":
 		body := strings.TrimSpace(r.FormValue("body"))
 		if body != "" {
-			_ = s.store.CreateComment("pull", pull.ID, u.ID, body)
+			if err := s.store.CreateComment("pull", pull.ID, u.ID, body); err != nil {
+				log.Printf("PR comment failed: %v", err)
+				redirect(w, r, back+"?err=Could+not+post+comment")
+				return
+			}
 		}
 		redirect(w, r, back+"#comments")
 	case "close":
 		if u.ID == pull.AuthorID || s.store.CanWrite(repo, u) {
 			_ = s.store.SetPullState(pull.ID, "closed")
-			gitops.CleanupPRRef(s.BarePath(repo))
+			gitops.CleanupPRRefN(s.BarePath(repo), pull.Number)
 		}
 		redirect(w, r, back)
 	case "merge":
@@ -357,6 +394,22 @@ func (s *Server) handlePullAction(w http.ResponseWriter, r *http.Request, repo *
 			return
 		}
 		bare := s.BarePath(repo)
+		// Per-repo merge lock: no two merges race the same target branch.
+		lock := s.repoMergeLock(repo.ID)
+		lock.Lock()
+		defer lock.Unlock()
+		// Pin check: the head you reviewed must still be the head you merge.
+		if pinned := strings.TrimSpace(r.FormValue("head_sha")); pinned != "" {
+			if cur, err := gitops.ResolveRef(bare, headRef); err == nil && cur != pinned {
+				redirect(w, r, back+"?err=Head+moved+since+you+reviewed+it.+Review+the+new+diff+before+merging.")
+				return
+			}
+		}
+		// Already-contained heads must not fake a merge commit.
+		if contained, err := gitops.IsAncestor(bare, headRef, pull.TargetBranch); err == nil && contained {
+			redirect(w, r, back+"?err=Head+is+already+contained+in+target+branch+(nothing+to+merge).")
+			return
+		}
 		authorName := u.Username
 		authorEmail := u.Email
 		if authorEmail == "" {
@@ -368,8 +421,13 @@ func (s *Server) handlePullAction(w http.ResponseWriter, r *http.Request, repo *
 			redirect(w, r, back+"?err="+escapeMsg("Merge+failed:+conflict+or+error.+See+server+log."))
 			return
 		}
-		_ = s.store.SetPullMerged(pull.ID, u.ID, mergeSha)
-		gitops.CleanupPRRef(bare)
+		if err := s.store.SetPullMerged(pull.ID, u.ID, mergeSha); err != nil {
+			// Merge IS pushed but DB disagrees — say so loudly, never claim clean success.
+			log.Printf("CRITICAL merge PR #%d pushed %s but SetPullMerged failed: %v", pull.Number, mergeSha, err)
+			redirect(w, r, back+"?err=Merge+was+pushed+but+recording+it+failed.+Tell+the+admin+(merge+commit+"+mergeSha[:7]+").")
+			return
+		}
+		gitops.CleanupPRRefN(bare, pull.Number)
 		_ = s.store.TouchRepo(repo.ID)
 		s.fireWebhooks(repo, "pull_request", map[string]any{"event": "pull_request", "action": "merged", "repo": repo.OwnerName + "/" + repo.Name, "number": pull.Number, "merge_commit": mergeSha})
 		redirect(w, r, back+"?msg=Merged")
@@ -431,14 +489,20 @@ func (s *Server) handleNewPull(w http.ResponseWriter, r *http.Request, repo *sto
 	} else {
 		// also allow form query echo
 	}
+	headRepoInvalid := false
 	if headRepoID == "" {
 		headRepo = repo
 		headRepoID = fmt.Sprintf("%d", repo.ID)
 	} else {
-		id, _ := strconv.ParseInt(headRepoID, 10, 64)
-		if rp, err := s.store.RepoByID(id); err == nil {
+		id, perr := strconv.ParseInt(headRepoID, 10, 64)
+		if perr != nil {
+			headRepoInvalid = true
+			headRepo = repo
+		} else if rp, err := s.store.RepoByID(id); err == nil {
 			headRepo = rp
 		} else {
+			// Supplied but nonexistent: NEVER silently retarget to upstream.
+			headRepoInvalid = true
 			headRepo = repo
 		}
 	}
@@ -458,7 +522,11 @@ func (s *Server) handleNewPull(w http.ResponseWriter, r *http.Request, repo *sto
 		}
 	}
 	data := s.repoViewData(repo, u)
+	data["Tab"] = "pulls"
 	data["Title"] = "New pull request · " + repo.OwnerName + "/" + repo.Name
+	data["TitleInput"] = r.FormValue("title")
+	data["BodyInput"] = r.FormValue("body")
+	data["HeadRepoInvalid"] = headRepoInvalid
 	data["TargetBranches"] = targetBranches
 	data["HeadBranches"] = headBranches
 	data["Candidates"] = candidates
@@ -509,7 +577,7 @@ func (s *Server) handleNewPull(w http.ResponseWriter, r *http.Request, repo *sto
 			s.render(w, r, "newpull.html", data)
 			return
 		}
-		if headRepo == nil {
+		if headRepo == nil || headRepoInvalid {
 			data["Err"] = "Invalid head repository."
 			s.render(w, r, "newpull.html", data)
 			return
@@ -531,6 +599,19 @@ func (s *Server) handleNewPull(w http.ResponseWriter, r *http.Request, repo *sto
 			data["Err"] = "Head repository is not eligible (must be this repo, a fork of it, or yours)."
 			s.render(w, r, "newpull.html", data)
 			return
+		}
+		if s.store.HasOpenPull(repo.ID, headRepo.ID, headBranch, baseBranch) {
+			data["Err"] = "An open pull request already exists for these branches."
+			s.render(w, r, "newpull.html", data)
+			return
+		}
+		// Empty / already-contained diffs are rejected (headRef computed in preview above)
+		if headRef != "" {
+			if contained, err := gitops.IsAncestor(bare, headRef, baseBranch); err == nil && contained {
+				data["Err"] = "No changes: head is already contained in the base branch."
+				s.render(w, r, "newpull.html", data)
+				return
+			}
 		}
 		pull, err := s.store.CreatePull(repo.ID, headRepo.ID, headBranch, baseBranch, u.ID, title, r.FormValue("body"))
 		if err != nil {

@@ -2,6 +2,7 @@ package web
 
 import (
 	"bytes"
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
@@ -9,7 +10,9 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"strings"
@@ -49,8 +52,72 @@ func containsEvent(list, ev string) bool {
 	return false
 }
 
+func parseURL(raw string) (*url.URL, error) {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return nil, err
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return nil, fmt.Errorf("webhook URL must be http(s)")
+	}
+	return u, nil
+}
+
+func lookupIPs(host string) ([]net.IP, error) {
+	if ip := net.ParseIP(host); ip != nil {
+		return []net.IP{ip}, nil
+	}
+	return net.LookupIP(host)
+}
+
+var webhookSem = make(chan struct{}, 4)
+
+// ssrfGuardedClient blocks webhook delivery to loopback/private/link-local
+// addresses (a repo-admin collaborator must not aim the phone-host at
+// 169.254.169.254 or LAN services) and re-validates every redirect hop.
+var webhookClient = &http.Client{
+	Timeout: 5 * time.Second,
+	Transport: &http.Transport{
+		MaxIdleConns:        4,
+		MaxIdleConnsPerHost: 2,
+		IdleConnTimeout:     30 * time.Second,
+	},
+	CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 3 {
+			return fmt.Errorf("too many redirects")
+		}
+		return validateWebhookURL(req.URL.String())
+	},
+}
+
+func validateWebhookURL(raw string) error {
+	u, err := parseURL(raw)
+	if err != nil {
+		return err
+	}
+	host := u.Hostname()
+	if host == "" {
+		return fmt.Errorf("missing host")
+	}
+	ips, err := lookupIPs(host)
+	if err != nil {
+		return err
+	}
+	for _, ip := range ips {
+		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+			return fmt.Errorf("webhook target %s is not a public address", host)
+		}
+	}
+	return nil
+}
+
 func (s *Server) deliverWebhook(url, secret, event string, body []byte) {
-	client := &http.Client{Timeout: 5 * time.Second}
+	webhookSem <- struct{}{}
+	defer func() { <-webhookSem }()
+	if err := validateWebhookURL(url); err != nil {
+		log.Printf("webhook blocked: %v", err)
+		return
+	}
 	req, err := http.NewRequest("POST", url, bytes.NewReader(body))
 	if err != nil {
 		return
@@ -62,12 +129,13 @@ func (s *Server) deliverWebhook(url, secret, event string, body []byte) {
 		mac.Write(body)
 		req.Header.Set("X-Hub-Signature-256", "sha256="+hex.EncodeToString(mac.Sum(nil)))
 	}
-	resp, err := client.Do(req)
+	resp, err := webhookClient.Do(req)
 	if err != nil {
-		log.Printf("webhook %s failed: %v", url, err)
+		log.Printf("webhook delivery failed: %v", err)
 		return
 	}
-	io.Copy(io.Discard, resp.Body)
+	// Bounded discard: a hostile endpoint must not stream GBs into /dev/null time.
+	_, _ = io.CopyN(io.Discard, resp.Body, 64<<10)
 	resp.Body.Close()
 }
 
@@ -79,24 +147,28 @@ func pktLine(s string) string {
 }
 
 func (s *Server) gitAuthUser(r *http.Request) *store.User {
-	// Bearer token
+	u, _, _ := s.gitAuth(r)
+	return u
+}
+
+// gitAuth authenticates mutations/clone via Bearer token or Basic
+// (username + token-or-password) ONLY. The browser session cookie is
+// deliberately NOT accepted here: session auth on git/API mutations is a
+// CSRF-shaped hole (cookies ride along cross-site). Scope: "write" for
+// password auth and write tokens, "read" for read-scoped tokens.
+func (s *Server) gitAuth(r *http.Request) (*store.User, string, bool) {
 	if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer ") {
 		tok := strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
-		if u, err := s.store.TokenUser(tok); err == nil {
-			return u
+		if u, scope, err := s.store.TokenAuth(tok); err == nil {
+			return u, scope, true
 		}
 	}
-	// Basic: username:password-or-token (git credential helpers)
 	if username, secret, ok := r.BasicAuth(); ok {
-		if u, err := s.store.AuthForGit(username, secret); err == nil {
-			return u
+		if u, scope, err := s.store.AuthScopeForGit(username, secret); err == nil {
+			return u, scope, true
 		}
 	}
-	// session cookie (browser-driven manual git commands with cookie jar — rare but harmless)
-	if u := s.currentUser(r); u != nil {
-		return u
-	}
-	return nil
+	return nil, "", false
 }
 
 func (s *Server) challenge(w http.ResponseWriter) {
@@ -131,15 +203,41 @@ func (s *Server) handleGitHTTP(w http.ResponseWriter, r *http.Request, urlPath s
 		return
 	}
 	isReceive := svc == "git-receive-pack"
-	user := s.gitAuthUser(r)
+	user, scope, authOK := s.gitAuth(r)
+	hasAuthHeader := r.Header.Get("Authorization") != ""
+	// Throttle failed Basic/token guesses per IP+account (each PBKDF2 guess
+	// is phone CPU). Only when credentials were actually presented.
+	if hasAuthHeader && user == nil {
+		guessed := ""
+		if un, _, ok := r.BasicAuth(); ok {
+			guessed = un
+		}
+		key := authKey(r, guessed)
+		s.noteLoginTry(key)
+		if s.rateLimited(key) {
+			http.Error(w, "too many authentication attempts", 429)
+			return
+		}
+	}
 
 	if isReceive {
 		if user == nil {
-			s.challenge(w)
+			if hasAuthHeader {
+				http.Error(w, "repository not found", 404) // bad creds: no existence oracle
+			} else {
+				s.challenge(w)
+			}
+			return
+		}
+		if scope == "read" {
+			http.Error(w, "read-scoped token cannot push", 403)
 			return
 		}
 		if !s.store.CanWrite(repo, user) {
-			w.Header().Set("WWW-Authenticate", `Basic realm="PocketForge"`)
+			if !s.store.CanRead(repo, user) {
+				http.Error(w, "repository not found", 404)
+				return
+			}
 			http.Error(w, "forbidden: push permission required", 403)
 			return
 		}
@@ -147,7 +245,11 @@ func (s *Server) handleGitHTTP(w http.ResponseWriter, r *http.Request, urlPath s
 		// read/clone: private needs auth+read, public open
 		if repo.Visibility == "private" {
 			if user == nil {
-				s.challenge(w)
+				if hasAuthHeader {
+					http.Error(w, "repository not found", 404)
+				} else {
+					s.challenge(w)
+				}
 				return
 			}
 			if !s.store.CanRead(repo, user) {
@@ -156,6 +258,15 @@ func (s *Server) handleGitHTTP(w http.ResponseWriter, r *http.Request, urlPath s
 			}
 		}
 	}
+	_ = authOK
+
+	// Global git-job semaphore: protects the phone from fork/CPU bombs.
+	if !s.gitAcquire() {
+		w.Header().Set("Retry-After", "5")
+		http.Error(w, "server busy, retry shortly", 503)
+		return
+	}
+	defer s.gitRelease()
 
 	// dispatch by service
 	switch {
@@ -166,7 +277,7 @@ func (s *Server) handleGitHTTP(w http.ResponseWriter, r *http.Request, urlPath s
 			http.Error(w, "smart HTTP only: ?service=git-upload-pack required", 400)
 			return
 		}
-		if service == "git-receive-pack" && (user == nil || !s.store.CanWrite(repo, user)) {
+		if service == "git-receive-pack" && (user == nil || scope == "read" || !s.store.CanWrite(repo, user)) {
 			s.challenge(w)
 			return
 		}
@@ -178,7 +289,9 @@ func (s *Server) handleGitHTTP(w http.ResponseWriter, r *http.Request, urlPath s
 		w.Header().Set("Cache-Control", "no-cache")
 		_, _ = io.WriteString(w, pktLine("# service="+service+"\n"))
 		_, _ = io.WriteString(w, "0000")
-		cmd := exec.Command("git", cmdName, "--stateless-rpc", "--advertise-refs", bare)
+		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, "git", cmdName, "--stateless-rpc", "--advertise-refs", bare)
 		cmd.Env = gitExecEnv(r)
 		cmd.Stdin = r.Body
 		cmd.Stdout = w
@@ -193,7 +306,9 @@ func (s *Server) handleGitHTTP(w http.ResponseWriter, r *http.Request, urlPath s
 			return
 		}
 		w.Header().Set("Content-Type", "application/x-git-upload-pack-result")
-		cmd := exec.Command("git", "upload-pack", "--stateless-rpc", bare)
+		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, "git", "upload-pack", "--stateless-rpc", bare)
 		cmd.Env = gitExecEnv(r)
 		cmd.Stdin = r.Body
 		cmd.Stdout = w
@@ -238,30 +353,56 @@ func (c *countingReader) Read(p []byte) (int, error) {
 }
 
 func (s *Server) handleReceivePack(w http.ResponseWriter, r *http.Request, repo *store.Repo, user *store.User, bare string) {
-	// Spool the whole push to disk in <=40MB parts first.
+	// Early reject on declared size before reading a single byte to flash.
+	if r.ContentLength > s.cfg.MaxPushBytes {
+		http.Error(w, fmt.Sprintf("push exceeds maximum size (%dMB)", s.cfg.MaxPushBytes>>20), 413)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Minute)
+	defer cancel()
+
+	// Small pushes (default <8MiB, Content-Length known) stream straight
+	// into git: no disk spool, no 2x flash writes for the common case.
+	directMax := s.cfg.DirectPushMaxBytes
+	if r.ContentLength >= 0 && r.ContentLength < directMax {
+		cr := &countingReader{r: r.Body, limit: s.cfg.MaxPushBytes}
+		w.Header().Set("Content-Type", "application/x-git-receive-pack-result")
+		cmd := exec.CommandContext(ctx, "git", "receive-pack", "--stateless-rpc", bare)
+		cmd.Env = gitExecEnv(r)
+		cmd.Stdin = cr
+		cmd.Stdout = w
+		var errb bytes.Buffer
+		cmd.Stderr = &errb
+		if runErr := cmd.Run(); runErr != nil {
+			log.Printf("receive-pack %s/%s (direct) failed: %v %s", repo.OwnerName, repo.Name, runErr, truncTail(errb.String(), 2048))
+			return
+		}
+		log.Printf("push %s/%s: %d bytes streamed direct", repo.OwnerName, repo.Name, cr.n)
+		s.afterPush(repo, user, bare, cr.n, false, 1)
+		return
+	}
+
+	// Large / unknown-size pushes: spool to disk in <=40MB parts first.
 	// If >90MB it is "split into n parts under 40MB each" (chunked=true);
 	// git still receives one logical pack via concatenated parts — the git
 	// wire protocol cannot split one pack across multiple pushes.
 	spoolDirParent := s.cfg.DataDir
 	_ = os.MkdirAll(spoolDirParent, 0o755)
-	cr := &countingReader{r: r.Body, limit: s.cfg.MaxPushBytes}
-	spool, err := chunkstore.SpoolReader(cr, chunkstore.Options{
+	spool, err := chunkstore.SpoolReader(r.Body, chunkstore.Options{
 		ThresholdBytes: s.cfg.PushChunkBytes,
 		PartSize:       s.cfg.PartBytes,
+		MaxBytes:       s.cfg.MaxPushBytes,
 		Dir:            spoolDirParent,
 		Progress: func(written int64, part int) {
-			// terminal progress bar for long pushes (per maintainer rules)
-			bar := chunkstore.ProgressBar(written, cr.n, 24)
-			if cr.n == 0 && written > 0 {
-				_ = bar
+			if written >= (16 << 20) { // progress bar for long pushes, <=1 line per part at 40MB parts
+				log.Printf("push %s/%s spool %s part=%d written=%dMB", repo.OwnerName, repo.Name,
+					chunkstore.ProgressBar(written, written, 24), part, written>>20)
 			}
-			log.Printf("push %s/%s spool %s part=%d written=%dMB", repo.OwnerName, repo.Name,
-				chunkstore.ProgressBar(written, written, 24), part, written>>20)
 		},
 	})
 	if err != nil {
 		log.Printf("push spool failed %s/%s: %v", repo.OwnerName, repo.Name, err)
-		http.Error(w, "push failed: "+err.Error(), 413)
+		http.Error(w, "push failed", 413)
 		return
 	}
 	defer spool.Cleanup()
@@ -269,8 +410,6 @@ func (s *Server) handleReceivePack(w http.ResponseWriter, r *http.Request, repo 
 	if spool.Chunked {
 		log.Printf("push %s/%s: %d bytes split into %d parts of <=%dMB (threshold %dMB)",
 			repo.OwnerName, repo.Name, spool.Size, len(spool.Parts), s.cfg.PartBytes>>20, s.cfg.PushChunkBytes>>20)
-	} else {
-		log.Printf("push %s/%s: %d bytes in %d part(s)", repo.OwnerName, repo.Name, spool.Size, len(spool.Parts))
 	}
 
 	reader, err := spool.Reader()
@@ -281,7 +420,7 @@ func (s *Server) handleReceivePack(w http.ResponseWriter, r *http.Request, repo 
 	defer reader.Close()
 
 	w.Header().Set("Content-Type", "application/x-git-receive-pack-result")
-	cmd := exec.Command("git", "receive-pack", "--stateless-rpc", bare)
+	cmd := exec.CommandContext(ctx, "git", "receive-pack", "--stateless-rpc", bare)
 	cmd.Env = gitExecEnv(r)
 	cmd.Stdin = reader
 	cmd.Stdout = w
@@ -289,27 +428,34 @@ func (s *Server) handleReceivePack(w http.ResponseWriter, r *http.Request, repo 
 	cmd.Stderr = &errb
 	runErr := cmd.Run()
 	if errb.Len() > 0 {
-		log.Printf("receive-pack %s/%s stderr: %s", repo.OwnerName, repo.Name, strings.TrimSpace(errb.String()))
+		log.Printf("receive-pack %s/%s stderr: %s", repo.OwnerName, repo.Name, truncTail(errb.String(), 2048))
 	}
 	if runErr != nil {
-		// response bytes may already be partially sent; log only
 		log.Printf("receive-pack %s/%s failed: %v", repo.OwnerName, repo.Name, runErr)
 		return
 	}
+	s.afterPush(repo, user, bare, spool.Size, spool.Chunked, len(spool.Parts))
+}
+
+func truncTail(s string, n int) string {
+	s = strings.TrimSpace(s)
+	if len(s) > n {
+		return s[len(s)-n:]
+	}
+	return s
+}
+
+func (s *Server) afterPush(repo *store.Repo, user *store.User, bare string, size int64, chunked bool, parts int) {
 	_ = s.store.TouchRepo(repo.ID)
-	// If HEAD pointed at unborn branch that now exists? Ensure default branch head sensible:
-	if gitops.IsEmpty(bare) == false {
-		// if default branch ref doesn't exist but another does, point HEAD at first branch
-		if !gitops.RefExists(bare, "refs/heads/"+repo.DefaultBranch) {
-			if branches, _ := gitops.ListBranches(bare); len(branches) > 0 {
-				_ = gitops.SetHead(bare, branches[0].Name)
-				_ = s.store.UpdateRepo(repo.ID, repo.Description, repo.Visibility, branches[0].Name)
-			}
+	if !gitops.IsEmpty(bare) && !gitops.RefExists(bare, "refs/heads/"+repo.DefaultBranch) {
+		if branches, _ := gitops.ListBranches(bare); len(branches) > 0 {
+			_ = gitops.SetHead(bare, branches[0].Name)
+			_ = s.store.UpdateRepo(repo.ID, repo.Description, repo.Visibility, branches[0].Name)
 		}
 	}
 	s.fireWebhooks(repo, "push", map[string]any{
 		"event": "push", "repo": repo.OwnerName + "/" + repo.Name, "pusher": user.Username,
-		"size": spool.Size, "chunked": spool.Chunked, "parts": len(spool.Parts),
+		"size": size, "chunked": chunked, "parts": parts,
 	})
 }
 
@@ -356,12 +502,18 @@ func (s *Server) routeAPI(w http.ResponseWriter, r *http.Request, path string) {
 			writeJSON(w, 200, map[string]any{"repos": out})
 			return
 		case http.MethodPost:
-			u := s.gitAuthUser(r)
-			if u == nil {
-				u = s.apiUser(r)
+			if ct := r.Header.Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+				writeJSON(w, 415, map[string]any{"error": "Content-Type must be application/json"})
+				return
 			}
+			// Mutations require token/Basic auth (never the session cookie).
+			u, scope, _ := s.gitAuth(r)
 			if u == nil {
-				writeJSON(w, 401, map[string]any{"error": "authentication required"})
+				writeJSON(w, 401, map[string]any{"error": "authentication required (use a personal access token)"})
+				return
+			}
+			if scope == "read" {
+				writeJSON(w, 403, map[string]any{"error": "read-scoped token cannot create repositories"})
 				return
 			}
 			var body struct {

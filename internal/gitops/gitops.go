@@ -6,11 +6,13 @@ package gitops
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -53,17 +55,88 @@ func gitEnv(extra ...string) []string {
 	return append(env, extra...)
 }
 
+// limitedBuffer caps retained output (memory) while still draining the
+// child's pipe, so a chatty git can never OOM the phone server.
+type limitedBuffer struct {
+	buf       bytes.Buffer
+	max       int
+	truncated bool
+}
+
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	if b.buf.Len() >= b.max {
+		b.truncated = true
+		return len(p), nil
+	}
+	if b.buf.Len()+len(p) > b.max {
+		b.buf.Write(p[:b.max-b.buf.Len()])
+		b.truncated = true
+		return len(p), nil
+	}
+	return b.buf.Write(p)
+}
+func (b *limitedBuffer) String() string { return b.buf.String() }
+
+const (
+	runStdoutCap = 16 << 20 // 16 MiB retained
+	runStderrCap = 256 << 10
+)
+
 func run(dir string, args ...string) (string, string, error) {
-	cmd := exec.Command("git", args...)
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", args...)
 	if dir != "" {
 		cmd.Dir = dir
 	}
 	cmd.Env = gitEnv()
-	var out, errb bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = &errb
+	out := &limitedBuffer{max: runStdoutCap}
+	errb := &limitedBuffer{max: runStderrCap}
+	cmd.Stdout = out
+	cmd.Stderr = errb
 	err := cmd.Run()
 	return out.String(), errb.String(), err
+}
+
+// readLimited reads up to limit+1 bytes from a git command's stdout; if the
+// child produces more than limit it is KILLED (not drained) — draining a
+// 500MB diff to /dev/null would still burn phone CPU/flash time.
+func readLimited(cmd *exec.Cmd, limit int64) (data []byte, truncated bool, err error) {
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, false, err
+	}
+	var errb limitedBuffer
+	errb.max = runStderrCap
+	cmd.Stderr = &errb
+	if err := cmd.Start(); err != nil {
+		return nil, false, err
+	}
+	data, readErr := io.ReadAll(io.LimitReader(stdout, limit+1))
+	if int64(len(data)) > limit {
+		truncated = true
+		data = data[:limit]
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+	}
+	waitErr := cmd.Wait()
+	if truncated {
+		return data, true, nil
+	}
+	if readErr != nil {
+		return data, false, readErr
+	}
+	if waitErr != nil && len(data) == 0 && errb.buf.Len() > 0 {
+		return nil, false, fmt.Errorf("%s", strings.TrimSpace(errb.String()))
+	}
+	return data, false, nil
+}
+
+func tmpNear(bare string) string {
+	base := filepath.Join(filepath.Dir(bare), "tmp")
+	_ = os.MkdirAll(base, 0o755)
+	return base
 }
 
 func InitBare(path string) error {
@@ -210,14 +283,13 @@ func Tree(bare, ref, subpath string) ([]Entry, error) {
 }
 
 func sortEntries(es []Entry) {
-	for i := 0; i < len(es); i++ {
-		for j := i + 1; j < len(es); j++ {
-			di, dj := es[i].Type == "tree", es[j].Type == "tree"
-			if dj && !di || (di == dj && es[j].Name < es[i].Name) {
-				es[i], es[j] = es[j], es[i]
-			}
+	sort.Slice(es, func(i, j int) bool {
+		di, dj := es[i].Type == "tree", es[j].Type == "tree"
+		if di != dj {
+			return di
 		}
-	}
+		return es[i].Name < es[j].Name
+	})
 }
 
 // ShowFile returns file content (caller is responsible for size policy via LimitReader trick:
@@ -227,34 +299,35 @@ func ShowFile(bare, ref, path string) ([]byte, error) {
 }
 
 func ShowFileLimited(bare, ref, path string, limit int64) ([]byte, error) {
-	cmd := exec.Command("git", "--git-dir", bare, "show", ref+":"+path)
+	data, _, err := ShowFileLimitedTrunc(bare, ref, path, limit)
+	return data, err
+}
+
+// ShowFileLimitedTrunc additionally reports whether output exceeded the cap
+// (the git child is killed in that case rather than blocking on a full pipe).
+func ShowFileLimitedTrunc(bare, ref, path string, limit int64) ([]byte, bool, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", "--git-dir", bare, "show", ref+":"+path)
 	cmd.Env = gitEnv()
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return nil, err
-	}
-	var errb bytes.Buffer
-	cmd.Stderr = &errb
-	if err := cmd.Start(); err != nil {
-		return nil, err
-	}
-	data, err := io.ReadAll(io.LimitReader(stdout, limit))
-	_ = cmd.Wait()
-	if len(data) == 0 && errb.Len() > 0 {
-		return nil, fmt.Errorf("%s", strings.TrimSpace(errb.String()))
-	}
-	return data, nil
+	return readLimited(cmd, limit)
 }
 
 func Log(bare, ref string, limit, skip int) ([]Commit, error) {
 	if limit <= 0 {
 		limit = 30
 	}
+	if limit > 200 {
+		limit = 200
+	}
+	if skip < 0 || skip > 100000 {
+		skip = 0
+	}
 	args := []string{"--git-dir", bare, "log", "--format=%H%x1f%P%x1f%an%x1f%aI%x1f%s", fmt.Sprintf("--max-count=%d", limit)}
 	if skip > 0 {
 		args = append(args, fmt.Sprintf("--skip=%d", skip))
 	}
-	args = append(args, ref)
+	args = append(args, "--end-of-options", ref)
 	out, stderr, err := run("", args...)
 	if err != nil {
 		if strings.Contains(stderr, "unknown revision") || strings.Contains(stderr, "bad object") {
@@ -305,34 +378,73 @@ func CommitInfo(bare, sha string) (*Commit, string, error) {
 	return c, p[4], nil
 }
 
+const EmptyTreeHash = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+
+// verifyRev ensures a rev names an existing commit (option-injection guard:
+// a ref like "--output=/path" must never reach git log/diff argv).
+func verifyRev(bare, ref string) error {
+	if ref == EmptyTreeHash {
+		return nil
+	}
+	if strings.HasPrefix(ref, "-") || ref == "" {
+		return fmt.Errorf("invalid ref %q", ref)
+	}
+	_, err := ResolveRef(bare, ref)
+	return err
+}
+
 // DiffBetween returns unified diff base..head capped at limit bytes.
+// On exceeding the cap the git child is killed (see readLimited).
+// Both revs are verified to exist first (bad refs are an ERROR, not an empty diff).
 func DiffBetween(bare, base, head string, limit int64) (string, bool, error) {
-	cmd := exec.Command("git", "--git-dir", bare, "diff", "--no-color", "--full-index", base+".."+head)
+	if err := verifyRev(bare, base); err != nil {
+		return "", false, fmt.Errorf("bad base ref %q", base)
+	}
+	if err := verifyRev(bare, head); err != nil {
+		return "", false, fmt.Errorf("bad head ref %q", head)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", "--git-dir", bare, "diff", "--no-color", "--full-index", base+".."+head)
 	cmd.Env = gitEnv()
-	stdout, err := cmd.StdoutPipe()
+	data, truncated, err := readLimited(cmd, limit)
 	if err != nil {
 		return "", false, err
-	}
-	var errb bytes.Buffer
-	cmd.Stderr = &errb
-	if err := cmd.Start(); err != nil {
-		return "", false, err
-	}
-	data, _ := io.ReadAll(io.LimitReader(stdout, limit+1))
-	_ = cmd.Wait()
-	truncated := int64(len(data)) > limit
-	if truncated {
-		data = data[:limit]
 	}
 	return string(data), truncated, nil
 }
 
 func DiffStat(bare, base, head string) (string, error) {
+	if err := verifyRev(bare, base); err != nil {
+		return "", fmt.Errorf("bad base ref %q", base)
+	}
+	if err := verifyRev(bare, head); err != nil {
+		return "", fmt.Errorf("bad head ref %q", head)
+	}
 	out, stderr, err := run("", "--git-dir", bare, "diff", "--stat", "--no-color", base+".."+head)
 	if err != nil {
 		return "", fmt.Errorf("%s", strings.TrimSpace(stderr))
 	}
 	return out, nil
+}
+
+// IsAncestor reports whether ancestor is contained in descendant (both verified).
+func IsAncestor(bare, ancestor, descendant string) (bool, error) {
+	if err := verifyRev(bare, ancestor); err != nil {
+		return false, err
+	}
+	if err := verifyRev(bare, descendant); err != nil {
+		return false, err
+	}
+	_, _, err := run("", "--git-dir", bare, "merge-base", "--is-ancestor", ancestor, descendant)
+	if err != nil {
+		// exit code 1 = not ancestor; other errors also land here — distinguish via rev-parse fallback
+		if _, rerr := ResolveRef(bare, ancestor); rerr == nil {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
 }
 
 func CreateTag(bare, tag, ref string) error {
@@ -357,21 +469,37 @@ func DeleteTag(bare, tag string) error {
 
 type ArchivePipe struct {
 	io.ReadCloser
-	cmd *exec.Cmd
+	cmd  *exec.Cmd
+	errb *limitedBuffer
 }
 
 func (a *ArchivePipe) Close() error {
 	err := a.ReadCloser.Close()
 	if a.cmd != nil && a.cmd.Process != nil {
-		_ = a.cmd.Wait()
+		done := make(chan struct{})
+		go func() {
+			_ = a.cmd.Wait()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			_ = a.cmd.Process.Kill()
+			<-done
+		}
 	}
 	return err
 }
 
 func Archive(bare, ref, format string) (*ArchivePipe, error) {
 	// format: zip | tar.gz
-	cmd := exec.Command("git", "--git-dir", bare, "archive", "--format="+format, ref)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	// cancel is invoked by Close via cmd watcher goroutine leaking ctx until process exit; acceptable bound.
+	_ = cancel
+	cmd := exec.CommandContext(ctx, "git", "--git-dir", bare, "archive", "--format="+format, ref)
 	cmd.Env = gitEnv()
+	errb := &limitedBuffer{max: runStderrCap}
+	cmd.Stderr = errb
 	rc, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, err
@@ -379,12 +507,12 @@ func Archive(bare, ref, format string) (*ArchivePipe, error) {
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
-	return &ArchivePipe{ReadCloser: rc, cmd: cmd}, nil
+	return &ArchivePipe{ReadCloser: rc, cmd: cmd, errb: errb}, nil
 }
 
 // CreateInitialCommit seeds a bare repo with README.md on main via a temp work repo.
 func CreateInitialCommit(bare, title, description, authorName, authorEmail string) error {
-	tmp, err := os.MkdirTemp("", "pf-seed-*")
+	tmp, err := os.MkdirTemp(tmpNear(bare), "pf-seed-*")
 	if err != nil {
 		return err
 	}
@@ -436,24 +564,28 @@ func CreateInitialCommit(bare, title, description, authorName, authorEmail strin
 	return nil
 }
 
-// EnsurePRRef fetches source branch into target bare as refs/pf/pr-<n>/head and returns that ref.
-// For same-repo PRs it is just the branch ref.
+// EnsurePRRef fetches source branch into target bare and returns that ref.
+// For same-repo PRs it is just the branch ref. prNumber>0 gives a per-PR ref
+// (refs/pf/pr-<n>) so concurrent PR views don't clobber one shared ref;
+// prNumber==0 uses refs/pf/head (preview path).
 func EnsurePRRef(targetBare, sourceBare, sourceBranch string, sameRepo bool) (string, error) {
+	return EnsurePRRefN(targetBare, sourceBare, sourceBranch, sameRepo, 0)
+}
+
+func EnsurePRRefN(targetBare, sourceBare, sourceBranch string, sameRepo bool, prNumber int64) (string, error) {
 	if sameRepo {
 		if _, err := HeadSha(targetBare, sourceBranch); err != nil {
 			return "", err
 		}
 		return "refs/heads/" + sourceBranch, nil
 	}
-	// fetch into a stable temp ref in target
 	ref := "refs/pf/head"
-	_, stderr, err := run("", "--git-dir", targetBare, "fetch", "--quiet", sourceBare, sourceBranch+":"+ref)
+	if prNumber > 0 {
+		ref = fmt.Sprintf("refs/pf/pr-%d", prNumber)
+	}
+	_, stderr, err := run("", "--git-dir", targetBare, "fetch", "--quiet", "--force", sourceBare, sourceBranch+":"+ref)
 	if err != nil {
-		// force variant
-		_, stderr2, err2 := run("", "--git-dir", targetBare, "fetch", "--quiet", "--force", sourceBare, sourceBranch+":"+ref)
-		if err2 != nil {
-			return "", fmt.Errorf("fetch source: %s / %s", strings.TrimSpace(stderr), strings.TrimSpace(stderr2))
-		}
+		return "", fmt.Errorf("fetch source: %s", strings.TrimSpace(stderr))
 	}
 	return ref, nil
 }
@@ -462,11 +594,19 @@ func CleanupPRRef(targetBare string) {
 	_, _, _ = run("", "--git-dir", targetBare, "update-ref", "-d", "refs/pf/head")
 }
 
+func CleanupPRRefN(targetBare string, prNumber int64) {
+	if prNumber > 0 {
+		_, _, _ = run("", "--git-dir", targetBare, "update-ref", "-d", fmt.Sprintf("refs/pf/pr-%d", prNumber))
+		return
+	}
+	CleanupPRRef(targetBare)
+}
+
 // MergePR merges sourceBranch (or FETCH_HEAD refspec) into targetBranch in targetBare
 // by doing a local temp clone, merge --no-ff, push back. Returns merge commit sha.
 // sourceRef is the ref in targetBare to merge from (branch or refs/pf/head).
 func MergePR(targetBare, sourceRef, targetBranch, title, authorName, authorEmail string) (string, error) {
-	tmp, err := os.MkdirTemp("", "pf-merge-*")
+	tmp, err := os.MkdirTemp(tmpNear(targetBare), "pf-merge-*")
 	if err != nil {
 		return "", err
 	}

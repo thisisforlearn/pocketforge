@@ -25,8 +25,15 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 		s.routeAPI(w, r, path)
 		return
 	}
-	// git smart HTTP: /{owner}/{repo}.git/{info/refs|git-upload-pack|git-receive-pack}
-	if strings.Contains(path, ".git/") {
+	// git smart HTTP ONLY for exact service paths — a repo file literally
+	// named x.git/... must not be hijacked into the git handler.
+	if segs := strings.Split(strings.Trim(path, "/"), "/"); len(segs) == 3 && strings.HasSuffix(segs[1], ".git") &&
+		(segs[2] == "info" || segs[2] == "git-upload-pack" || segs[2] == "git-receive-pack") {
+		// info/refs arrives as /owner/repo.git/info/refs (4 segments) — handled below too
+		s.handleGitHTTP(w, r, path)
+		return
+	}
+	if segs := strings.Split(strings.Trim(path, "/"), "/"); len(segs) == 4 && strings.HasSuffix(segs[1], ".git") && segs[2] == "info" && segs[3] == "refs" {
 		s.handleGitHTTP(w, r, path)
 		return
 	}

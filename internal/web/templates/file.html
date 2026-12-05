@@ -5,9 +5,9 @@
 <a href="/{{.Repo.OwnerName}}/{{.Repo.Name}}">{{.Repo.Name}}</a> ·
 <a href="/{{.Repo.OwnerName}}/{{.Repo.Name}}/src/{{.Branch}}">{{.Branch}}</a> /
 <span class="mono">{{.FilePath}}</span>
-<span class="faint small">· {{bytes .FileSize}} · {{.Lines}} lines</span>
+<span class="faint small">· {{bytes .FileSize}}{{if not .IsBinary}} · {{.Lines}} lines{{end}}</span>
 </div>
-{{if .Truncated}}<div class="flash">File is larger than the 2 MB preview limit — showing the first part. Download an archive from the repo page for the full file.</div>{{end}}
+{{if .Truncated}}<div class="flash">File is larger than the 2 MB preview limit — showing the first part. <a href="/{{.Repo.OwnerName}}/{{.Repo.Name}}/archive/{{.Branch}}.tar.gz">Download the branch archive</a> for the full file.</div>{{end}}
 {{if .IsBinary}}
 <div class="card empty">Binary file — preview not available.<br><br><a class="btn" href="/{{.Repo.OwnerName}}/{{.Repo.Name}}/archive/{{.Branch}}.tar.gz">Download branch archive</a></div>
 {{else}}

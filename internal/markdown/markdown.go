@@ -413,28 +413,50 @@ func parseLinkAt(s string, start int) (text, url string, consumed int, ok bool) 
 }
 
 func isAllowedLinkURL(u string) bool {
-	if u == "" {
+	return isAllowedURL(u, true)
+}
+
+func isAllowedImageURL(u string) bool {
+	return isAllowedURL(u, false)
+}
+
+// isAllowedURL permits http(s)/mailto (links only), root-relative, fragment,
+// and schemeless relative URLs (docs/guide.md, ./x.png — the dominant README
+// style). It rejects protocol-relative //host, backslash tricks, control
+// chars, and any other scheme (javascript:, data:, vbscript: …).
+func isAllowedURL(u string, isLink bool) bool {
+	if u == "" || strings.Contains(u, "\\") {
+		return false
+	}
+	for _, r := range u {
+		if r <= ' ' || r == 0x7f {
+			return false
+		}
+	}
+	if strings.HasPrefix(u, "//") {
 		return false
 	}
 	if strings.HasPrefix(u, "/") || strings.HasPrefix(u, "#") {
 		return true
 	}
 	lower := strings.ToLower(u)
-	return strings.HasPrefix(lower, "http://") ||
-		strings.HasPrefix(lower, "https://") ||
-		strings.HasPrefix(lower, "mailto:")
-}
-
-func isAllowedImageURL(u string) bool {
-	if u == "" {
-		return false
-	}
-	if strings.HasPrefix(u, "/") {
+	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
 		return true
 	}
-	lower := strings.ToLower(u)
-	return strings.HasPrefix(lower, "http://") ||
-		strings.HasPrefix(lower, "https://")
+	if isLink && strings.HasPrefix(lower, "mailto:") {
+		return true
+	}
+	// schemeless relative: no ':' before the first '/', '?' or '#'
+	for i, r := range u {
+		if r == ':' {
+			return false
+		}
+		if r == '/' || r == '?' || r == '#' {
+			_ = i
+			break
+		}
+	}
+	return true
 }
 
 // skipCodeSpan returns the index just after the closing backtick of a code

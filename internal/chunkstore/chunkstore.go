@@ -41,6 +41,9 @@ type Options struct {
 	// part is the 1-based number of the part just completed (0 when no
 	// part was written, e.g. for empty input at the final call).
 	Progress func(written int64, part int)
+	// MaxBytes, when > 0, aborts spooling (and removes the spool dir) once
+	// more than MaxBytes have been read.
+	MaxBytes int64
 }
 
 // Spool is a stream spooled to disk as a sequence of part files.
@@ -164,6 +167,33 @@ func (w *partWriter) abort() {
 //
 // On any error, the spool directory is removed and a nil Spool is returned
 // with the error.
+type maxReader struct {
+	r      io.Reader
+	remain int64
+}
+
+func (m *maxReader) Read(p []byte) (int, error) {
+	if m.remain <= 0 {
+		// one more byte would exceed the cap
+		one := make([]byte, 1)
+		n, err := m.r.Read(one)
+		if n > 0 {
+			return 0, errors.New("chunkstore: input exceeds MaxBytes")
+		}
+		return 0, err
+	}
+	if int64(len(p)) > m.remain {
+		p = p[:m.remain+1] // +1 to detect overflow on the next read past cap
+	}
+	n, err := m.r.Read(p)
+	m.remain -= int64(n)
+	return n, err
+}
+
+// Options.MaxBytes (when >0) aborts spooling once more than MaxBytes have
+// been read; the partial spool directory is removed. Callers should ALSO
+// pre-check Content-Length when known — MaxBytes is the safety net, not
+// the early reject.
 func SpoolReader(r io.Reader, opts Options) (*Spool, error) {
 	if r == nil {
 		return nil, errors.New("chunkstore: nil reader")
@@ -198,8 +228,12 @@ func SpoolReader(r io.Reader, opts Options) (*Spool, error) {
 		progress: opts.Progress,
 	}
 
-	buf := make([]byte, 1<<20)
-	if _, err := io.CopyBuffer(pw, r, buf); err != nil {
+	src := r
+	if opts.MaxBytes > 0 {
+		src = &maxReader{r: r, remain: opts.MaxBytes}
+	}
+	buf := make([]byte, 256<<10)
+	if _, err := io.CopyBuffer(pw, src, buf); err != nil {
 		pw.abort()
 		_ = os.RemoveAll(dir)
 		return nil, fmt.Errorf("chunkstore: spooling: %w", err)

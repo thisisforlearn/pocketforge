@@ -125,5 +125,6 @@ select.branchsel{width:auto;min-height:44px}
 .clonebox input{flex:1;min-width:180px}
 hr.sep{border:0;border-top:1px solid var(--line);margin:20px 0}
 h2.sec{font-size:1.05rem;margin:22px 0 10px}
+@media(pointer:coarse){.btn.small{min-height:44px}}
 table.simple{width:100%;border-collapse:collapse;font-size:.9rem}
 table.simple td,table.simple th{padding:9px 8px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}
