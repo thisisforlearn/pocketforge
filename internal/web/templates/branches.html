@@ -1,0 +1,15 @@
+{{template "head" .}}
+{{template "repohead" .}}
+{{template "repotabs" .}}
+<h1 style="font-size:1.25rem">Branches</h1>
+{{if .Branches}}<div class="card" style="padding:4px 14px">
+<table class="simple">
+{{range .Branches}}<tr><td><span class="mono">{{.Name}}</span> {{if .IsDefault}}<span class="badge pub">default</span>{{end}}</td>
+<td class="mono small faint">{{sha7 .Sha}}</td>
+<td style="text-align:right">
+<a class="btn small" href="/{{$.Repo.OwnerName}}/{{$.Repo.Name}}/src/{{.Name}}">Browse</a>
+{{if and $.CanWrite (not .IsDefault)}}<form class="inlineform" method="post" action="/{{$.Repo.OwnerName}}/{{$.Repo.Name}}/branches" onsubmit="return confirm('Delete branch {{.Name}}?')"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="branch" value="{{.Name}}"><button class="btn small danger" type="submit">Delete</button></form>{{end}}
+</td></tr>{{end}}
+</table></div>
+{{else}}<div class="card empty">No branches yet. Push something first.</div>{{end}}
+{{template "foot" .}}

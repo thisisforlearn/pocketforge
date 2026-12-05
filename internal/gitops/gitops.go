@@ -1,0 +1,533 @@
+// Package gitops wraps the native git CLI for bare-repository operations.
+// Native git is the gold standard on Termux (pkg install git) and avoids
+// pure-Go push interop bugs. Every command sets a private author identity
+// explicitly so it works with no global git config.
+package gitops
+
+import (
+	"bytes"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+)
+
+type Branch struct {
+	Name      string
+	Sha       string
+	IsDefault bool
+}
+
+type Tag struct {
+	Name string
+	Sha  string
+}
+
+type Entry struct {
+	Name string
+	Mode string
+	Type string // tree | blob
+	Size int64  // -1 unknown
+	Sha  string
+}
+
+type Commit struct {
+	Sha     string
+	Short   string
+	Parents string
+	Author  string
+	Date    time.Time
+	Subject string
+}
+
+func gitEnv(extra ...string) []string {
+	env := os.Environ()
+	env = append(env,
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_TERMINAL_PROMPT=0",
+	)
+	return append(env, extra...)
+}
+
+func run(dir string, args ...string) (string, string, error) {
+	cmd := exec.Command("git", args...)
+	if dir != "" {
+		cmd.Dir = dir
+	}
+	cmd.Env = gitEnv()
+	var out, errb bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &errb
+	err := cmd.Run()
+	return out.String(), errb.String(), err
+}
+
+func InitBare(path string) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	_, stderr, err := run("", "init", "--bare", "-b", "main", path)
+	if err != nil {
+		return fmt.Errorf("git init --bare: %s: %w", strings.TrimSpace(stderr), err)
+	}
+	// Ensure HEAD points at main even on old git without -b support paths.
+	_, _, _ = run("", "--git-dir", path, "symbolic-ref", "HEAD", "refs/heads/main")
+	return nil
+}
+
+func CopyBare(src, dst string) error {
+	_, stderr, err := run("", "clone", "--bare", "--quiet", src, dst)
+	if err != nil {
+		return fmt.Errorf("clone --bare: %s: %w", strings.TrimSpace(stderr), err)
+	}
+	return nil
+}
+
+func DefaultBranch(bare string) string {
+	out, _, err := run("", "--git-dir", bare, "symbolic-ref", "HEAD")
+	if err != nil {
+		return "main"
+	}
+	ref := strings.TrimSpace(out)
+	if strings.HasPrefix(ref, "refs/heads/") {
+		return strings.TrimPrefix(ref, "refs/heads/")
+	}
+	return "main"
+}
+
+func SetHead(bare, branch string) error {
+	_, stderr, err := run("", "--git-dir", bare, "symbolic-ref", "HEAD", "refs/heads/"+branch)
+	if err != nil {
+		return fmt.Errorf("symbolic-ref: %s: %w", strings.TrimSpace(stderr), err)
+	}
+	return nil
+}
+
+func IsEmpty(bare string) bool {
+	_, _, err := run("", "--git-dir", bare, "rev-parse", "--verify", "HEAD")
+	return err != nil
+}
+
+func ResolveRef(bare, ref string) (string, error) {
+	out, stderr, err := run("", "--git-dir", bare, "rev-parse", "--verify", "--quiet", ref+"^{commit}")
+	if err != nil {
+		return "", fmt.Errorf("resolve %s: %s", ref, strings.TrimSpace(stderr))
+	}
+	return strings.TrimSpace(out), nil
+}
+
+func HeadSha(bare, branch string) (string, error) {
+	return ResolveRef(bare, "refs/heads/"+branch)
+}
+
+// ExistsRef: branch or tag name resolution
+func RefExists(bare, ref string) bool {
+	_, err := ResolveRef(bare, ref)
+	return err == nil
+}
+
+func ListBranches(bare string) ([]Branch, error) {
+	out, stderr, err := run("", "--git-dir", bare, "for-each-ref", "--format=%(refname:short)%00%(objectname)", "refs/heads/")
+	if err != nil {
+		return nil, fmt.Errorf("%s", strings.TrimSpace(stderr))
+	}
+	def := DefaultBranch(bare)
+	var branches []Branch
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimRight(line, "\r")
+		if line == "" {
+			continue
+		}
+		parts := strings.SplitN(line, "\x00", 2)
+		if len(parts) != 2 {
+			continue
+		}
+		branches = append(branches, Branch{Name: parts[0], Sha: parts[1], IsDefault: parts[0] == def})
+	}
+	return branches, nil
+}
+
+func ListTags(bare string) ([]Tag, error) {
+	out, stderr, err := run("", "--git-dir", bare, "for-each-ref", "--format=%(refname:short)%00%(objectname)", "refs/tags/")
+	if err != nil {
+		return nil, fmt.Errorf("%s", strings.TrimSpace(stderr))
+	}
+	var tags []Tag
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimRight(line, "\r")
+		if line == "" {
+			continue
+		}
+		parts := strings.SplitN(line, "\x00", 2)
+		if len(parts) != 2 {
+			continue
+		}
+		tags = append(tags, Tag{Name: parts[0], Sha: parts[1]})
+	}
+	return tags, nil
+}
+
+// Tree lists entries at ref:subpath (subpath "" or "a/b").
+func Tree(bare, ref, subpath string) ([]Entry, error) {
+	spec := ref
+	if subpath != "" {
+		spec = ref + ":" + subpath
+	}
+	out, stderr, err := run("", "--git-dir", bare, "ls-tree", "-z", "-l", spec)
+	if err != nil {
+		return nil, fmt.Errorf("ls-tree %s: %s", spec, strings.TrimSpace(stderr))
+	}
+	var entries []Entry
+	for _, rec := range strings.Split(out, "\x00") {
+		if rec == "" {
+			continue
+		}
+		// "<mode> <type> <sha> <size>\t<name>"
+		tab := strings.Index(rec, "\t")
+		if tab < 0 {
+			continue
+		}
+		meta := strings.Fields(rec[:tab])
+		name := rec[tab+1:]
+		if len(meta) < 3 {
+			continue
+		}
+		e := Entry{Mode: meta[0], Type: meta[1], Sha: meta[2], Name: name, Size: -1}
+		if len(meta) >= 4 && meta[3] != "-" {
+			if n, err := strconv.ParseInt(meta[3], 10, 64); err == nil {
+				e.Size = n
+			}
+		}
+		entries = append(entries, e)
+	}
+	// dirs first, then alpha
+	sortEntries(entries)
+	return entries, nil
+}
+
+func sortEntries(es []Entry) {
+	for i := 0; i < len(es); i++ {
+		for j := i + 1; j < len(es); j++ {
+			di, dj := es[i].Type == "tree", es[j].Type == "tree"
+			if dj && !di || (di == dj && es[j].Name < es[i].Name) {
+				es[i], es[j] = es[j], es[i]
+			}
+		}
+	}
+}
+
+// ShowFile returns file content (caller is responsible for size policy via LimitReader trick:
+// we already bound by reading through a limited pipe in ShowFileLimited).
+func ShowFile(bare, ref, path string) ([]byte, error) {
+	return ShowFileLimited(bare, ref, path, 8<<20)
+}
+
+func ShowFileLimited(bare, ref, path string, limit int64) ([]byte, error) {
+	cmd := exec.Command("git", "--git-dir", bare, "show", ref+":"+path)
+	cmd.Env = gitEnv()
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	var errb bytes.Buffer
+	cmd.Stderr = &errb
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	data, err := io.ReadAll(io.LimitReader(stdout, limit))
+	_ = cmd.Wait()
+	if len(data) == 0 && errb.Len() > 0 {
+		return nil, fmt.Errorf("%s", strings.TrimSpace(errb.String()))
+	}
+	return data, nil
+}
+
+func Log(bare, ref string, limit, skip int) ([]Commit, error) {
+	if limit <= 0 {
+		limit = 30
+	}
+	args := []string{"--git-dir", bare, "log", "--format=%H%x1f%P%x1f%an%x1f%aI%x1f%s", fmt.Sprintf("--max-count=%d", limit)}
+	if skip > 0 {
+		args = append(args, fmt.Sprintf("--skip=%d", skip))
+	}
+	args = append(args, ref)
+	out, stderr, err := run("", args...)
+	if err != nil {
+		if strings.Contains(stderr, "unknown revision") || strings.Contains(stderr, "bad object") {
+			return nil, nil // empty repo
+		}
+		return nil, fmt.Errorf("%s", strings.TrimSpace(stderr))
+	}
+	var commits []Commit
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimRight(line, "\r")
+		if line == "" {
+			continue
+		}
+		p := strings.SplitN(line, "\x1f", 5)
+		if len(p) < 5 {
+			continue
+		}
+		c := Commit{Sha: p[0], Parents: p[1], Author: p[2], Subject: p[4]}
+		if len(c.Sha) > 7 {
+			c.Short = c.Sha[:7]
+		} else {
+			c.Short = c.Sha
+		}
+		if t, err := time.Parse(time.RFC3339, p[3]); err == nil {
+			c.Date = t
+		}
+		commits = append(commits, c)
+	}
+	return commits, nil
+}
+
+func CommitInfo(bare, sha string) (*Commit, string, error) {
+	out, stderr, err := run("", "--git-dir", bare, "show", "-s", "--format=%H%x1f%P%x1f%an%x1f%aI%x1f%B", sha)
+	if err != nil {
+		return nil, "", fmt.Errorf("%s", strings.TrimSpace(stderr))
+	}
+	p := strings.SplitN(out, "\x1f", 5)
+	if len(p) < 5 {
+		return nil, "", fmt.Errorf("bad commit")
+	}
+	c := &Commit{Sha: p[0], Parents: p[1], Author: p[2], Subject: strings.TrimSpace(strings.SplitN(p[4], "\n", 2)[0])}
+	if len(c.Sha) > 7 {
+		c.Short = c.Sha[:7]
+	}
+	if t, err := time.Parse(time.RFC3339, p[3]); err == nil {
+		c.Date = t
+	}
+	return c, p[4], nil
+}
+
+// DiffBetween returns unified diff base..head capped at limit bytes.
+func DiffBetween(bare, base, head string, limit int64) (string, bool, error) {
+	cmd := exec.Command("git", "--git-dir", bare, "diff", "--no-color", "--full-index", base+".."+head)
+	cmd.Env = gitEnv()
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return "", false, err
+	}
+	var errb bytes.Buffer
+	cmd.Stderr = &errb
+	if err := cmd.Start(); err != nil {
+		return "", false, err
+	}
+	data, _ := io.ReadAll(io.LimitReader(stdout, limit+1))
+	_ = cmd.Wait()
+	truncated := int64(len(data)) > limit
+	if truncated {
+		data = data[:limit]
+	}
+	return string(data), truncated, nil
+}
+
+func DiffStat(bare, base, head string) (string, error) {
+	out, stderr, err := run("", "--git-dir", bare, "diff", "--stat", "--no-color", base+".."+head)
+	if err != nil {
+		return "", fmt.Errorf("%s", strings.TrimSpace(stderr))
+	}
+	return out, nil
+}
+
+func CreateTag(bare, tag, ref string) error {
+	sha, err := ResolveRef(bare, ref)
+	if err != nil {
+		return err
+	}
+	_, stderr, err := run("", "--git-dir", bare, "update-ref", "refs/tags/"+tag, sha)
+	if err != nil {
+		return fmt.Errorf("%s", strings.TrimSpace(stderr))
+	}
+	return nil
+}
+
+func DeleteTag(bare, tag string) error {
+	_, stderr, err := run("", "--git-dir", bare, "update-ref", "-d", "refs/tags/"+tag)
+	if err != nil {
+		return fmt.Errorf("%s", strings.TrimSpace(stderr))
+	}
+	return nil
+}
+
+type ArchivePipe struct {
+	io.ReadCloser
+	cmd *exec.Cmd
+}
+
+func (a *ArchivePipe) Close() error {
+	err := a.ReadCloser.Close()
+	if a.cmd != nil && a.cmd.Process != nil {
+		_ = a.cmd.Wait()
+	}
+	return err
+}
+
+func Archive(bare, ref, format string) (*ArchivePipe, error) {
+	// format: zip | tar.gz
+	cmd := exec.Command("git", "--git-dir", bare, "archive", "--format="+format, ref)
+	cmd.Env = gitEnv()
+	rc, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	return &ArchivePipe{ReadCloser: rc, cmd: cmd}, nil
+}
+
+// CreateInitialCommit seeds a bare repo with README.md on main via a temp work repo.
+func CreateInitialCommit(bare, title, description, authorName, authorEmail string) error {
+	tmp, err := os.MkdirTemp("", "pf-seed-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(tmp)
+	work := filepath.Join(tmp, "work")
+	env := gitEnv(
+		"GIT_AUTHOR_NAME="+authorName, "GIT_AUTHOR_EMAIL="+authorEmail,
+		"GIT_COMMITTER_NAME="+authorName, "GIT_COMMITTER_EMAIL="+authorEmail,
+	)
+	mk := func(args ...string) error {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = work
+		cmd.Env = env
+		var errb bytes.Buffer
+		cmd.Stderr = &errb
+		if err := cmd.Run(); err != nil {
+			return fmt.Errorf("git %v: %s", args, errb.String())
+		}
+		return nil
+	}
+	if err := exec.Command("git", "init", "-b", "main", work).Run(); err != nil {
+		// old git fallback
+		if err := os.MkdirAll(work, 0o755); err != nil {
+			return err
+		}
+		if err := mk("init"); err != nil {
+			return err
+		}
+		_ = mk("symbolic-ref", "HEAD", "refs/heads/main")
+	}
+	readme := "# " + title + "\n"
+	if description != "" {
+		readme += "\n" + description + "\n"
+	}
+	if err := os.WriteFile(filepath.Join(work, "README.md"), []byte(readme), 0o644); err != nil {
+		return err
+	}
+	ignore := "# generated by PocketForge\n*.log\n"
+	_ = os.WriteFile(filepath.Join(work, ".gitignore"), []byte(ignore), 0o644)
+	if err := mk("add", "README.md", ".gitignore"); err != nil {
+		return err
+	}
+	if err := mk("commit", "-m", "Initial commit"); err != nil {
+		return err
+	}
+	if err := mk("push", "--quiet", bare, "main"); err != nil {
+		return err
+	}
+	return nil
+}
+
+// EnsurePRRef fetches source branch into target bare as refs/pf/pr-<n>/head and returns that ref.
+// For same-repo PRs it is just the branch ref.
+func EnsurePRRef(targetBare, sourceBare, sourceBranch string, sameRepo bool) (string, error) {
+	if sameRepo {
+		if _, err := HeadSha(targetBare, sourceBranch); err != nil {
+			return "", err
+		}
+		return "refs/heads/" + sourceBranch, nil
+	}
+	// fetch into a stable temp ref in target
+	ref := "refs/pf/head"
+	_, stderr, err := run("", "--git-dir", targetBare, "fetch", "--quiet", sourceBare, sourceBranch+":"+ref)
+	if err != nil {
+		// force variant
+		_, stderr2, err2 := run("", "--git-dir", targetBare, "fetch", "--quiet", "--force", sourceBare, sourceBranch+":"+ref)
+		if err2 != nil {
+			return "", fmt.Errorf("fetch source: %s / %s", strings.TrimSpace(stderr), strings.TrimSpace(stderr2))
+		}
+	}
+	return ref, nil
+}
+
+func CleanupPRRef(targetBare string) {
+	_, _, _ = run("", "--git-dir", targetBare, "update-ref", "-d", "refs/pf/head")
+}
+
+// MergePR merges sourceBranch (or FETCH_HEAD refspec) into targetBranch in targetBare
+// by doing a local temp clone, merge --no-ff, push back. Returns merge commit sha.
+// sourceRef is the ref in targetBare to merge from (branch or refs/pf/head).
+func MergePR(targetBare, sourceRef, targetBranch, title, authorName, authorEmail string) (string, error) {
+	tmp, err := os.MkdirTemp("", "pf-merge-*")
+	if err != nil {
+		return "", err
+	}
+	defer os.RemoveAll(tmp)
+	work := filepath.Join(tmp, "work")
+	env := gitEnv(
+		"GIT_AUTHOR_NAME="+authorName, "GIT_AUTHOR_EMAIL="+authorEmail,
+		"GIT_COMMITTER_NAME="+authorName, "GIT_COMMITTER_EMAIL="+authorEmail,
+	)
+	runW := func(args ...string) (string, error) {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = work
+		cmd.Env = env
+		var outb, errb bytes.Buffer
+		cmd.Stdout = &outb
+		cmd.Stderr = &errb
+		if err := cmd.Run(); err != nil {
+			return errb.String(), fmt.Errorf("git %s: %s", strings.Join(args, " "), strings.TrimSpace(errb.String()))
+		}
+		return outb.String(), nil
+	}
+	// clone target bare locally
+	{
+		cmd := exec.Command("git", "clone", "--quiet", targetBare, work)
+		cmd.Env = env
+		var errb bytes.Buffer
+		cmd.Stderr = &errb
+		if err := cmd.Run(); err != nil {
+			return "", fmt.Errorf("clone: %s", errb.String())
+		}
+	}
+	if _, err := runW("checkout", "--quiet", targetBranch); err != nil {
+		// branch may need tracking; try -B local from origin
+		if _, err2 := runW("checkout", "-B", targetBranch, "origin/"+targetBranch); err2 != nil {
+			return "", err
+		}
+	}
+	// fetch source git-dir ref: clone's origin IS targetBare; if sourceRef is refs/pf/head it
+	// exists there after fetch. If it's a branch in same repo, origin/<branch> works.
+	mergeArg := sourceRef
+	if strings.HasPrefix(sourceRef, "refs/heads/") {
+		mergeArg = "origin/" + strings.TrimPrefix(sourceRef, "refs/heads/")
+		_, _ = runW("fetch", "--quiet", "origin", strings.TrimPrefix(sourceRef, "refs/heads/"))
+	} else if strings.HasPrefix(sourceRef, "refs/pf/") {
+		// clones don't fetch refs/pf/* by default — fetch it explicitly from origin (target bare)
+		if _, err := runW("fetch", "--quiet", "origin", sourceRef+":"+sourceRef); err != nil {
+			return "", err
+		}
+	}
+	if _, err := runW("merge", "--no-ff", "--no-edit", "-m", title, mergeArg); err != nil {
+		_, _ = runW("merge", "--abort")
+		return "", err
+	}
+	out, err := runW("rev-parse", "HEAD")
+	if err != nil {
+		return "", err
+	}
+	sha := strings.TrimSpace(out)
+	// push to target bare (origin path is targetBare)
+	if _, err := runW("push", "--quiet", "origin", targetBranch); err != nil {
+		return "", err
+	}
+	return sha, nil
+}

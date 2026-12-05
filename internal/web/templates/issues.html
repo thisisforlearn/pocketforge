@@ -1,0 +1,24 @@
+{{template "head" .}}
+{{template "repohead" .}}
+{{template "repotabs" .}}
+<div class="rowbtns" style="justify-content:space-between;margin-bottom:12px">
+<div class="rowbtns">
+<a class="btn small{{if eq .StateFilter "open"}} primary{{end}}" href="?state=open">Open <span class="count">{{.OpenCount}}</span></a>
+<a class="btn small{{if eq .StateFilter "closed"}} primary{{end}}" href="?state=closed">Closed <span class="count">{{.ClosedCount}}</span></a>
+<a class="btn small{{if eq .StateFilter "all"}} primary{{end}}" href="?state=all">All</a>
+</div></div>
+{{if .Issues}}<div class="card" style="padding:4px 14px">
+{{range .Issues}}<div class="listrow"><span>{{if eq .State "open"}}🟢{{else}}🔴{{end}}</span>
+<div class="grow"><a class="titlelink" href="/{{$.Repo.OwnerName}}/{{$.Repo.Name}}/issues/{{.Number}}">#{{.Number}} {{.Title}}</a>
+<div class="small faint">by @{{.Author}} · {{date .CreatedAt}} · {{.State}}</div></div></div>{{end}}
+</div>{{else}}<div class="card empty">No {{.StateFilter}} issues.</div>{{end}}
+
+{{if .User}}<div class="card"><h2 class="sec" style="margin-top:0">Open a new issue</h2>
+<form method="post" action="/{{.Repo.OwnerName}}/{{.Repo.Name}}/issues">
+<input type="hidden" name="csrf" value="{{.CSRF}}">
+<div class="field"><label>Title *</label><input type="text" name="title" required></div>
+<div class="field"><label>Details</label><textarea name="body" placeholder="Markdown supported"></textarea></div>
+<button class="btn primary" type="submit">Open issue</button>
+</form></div>
+{{else}}<p class="muted small">Sign in to open an issue.</p>{{end}}
+{{template "foot" .}}

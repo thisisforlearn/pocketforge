@@ -1,0 +1,9 @@
+{{template "head" .}}
+{{template "repohead" .}}
+{{template "repotabs" .}}
+<h1 style="font-size:1.25rem">Compare <span class="mono">{{.Base}}</span> … <span class="mono">{{.Head}}</span></h1>
+{{if .Diff}}<div class="codebox diff">{{range splitLines .Diff}}<div class="{{diffClass .}}">{{.}}</div>{{end}}</div>
+{{if .DiffTruncated}}<p class="hint">Diff truncated for phone performance.</p>{{end}}
+{{else}}<div class="card empty">No differences.</div>{{end}}
+<p class="small muted" style="margin-top:12px">Open a <a href="/{{.Repo.OwnerName}}/{{.Repo.Name}}/pulls/new">new pull request</a> to propose merging these branches.</p>
+{{template "foot" .}}

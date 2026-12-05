@@ -1,0 +1,51 @@
+{{template "head" .}}
+{{template "repohead" .}}
+{{template "repotabs" .}}
+{{with .Repo}}
+{{if $.IsFork}}<p class="small muted">Forked from <a href="/{{$.ForkSourceOwner}}/{{$.ForkSourceName}}">{{$.ForkSourceOwner}}/{{$.ForkSourceName}}</a></p>{{end}}
+{{end}}
+{{if .IsEmpty}}
+<div class="card">
+<h2 style="margin-top:0">This repository is empty</h2>
+<p class="muted">Push your first commit:</p>
+<div class="codebox"><pre>git remote add origin http://{{.CloneHost}}/{{.Repo.OwnerName}}/{{.Repo.Name}}.git
+git branch -M main
+git push -u origin main</pre></div>
+<p class="hint">Use your PocketForge username and a personal access token (Settings → tokens) as the password. Pushes over 90 MB are split server-side into ≤40 MB parts.</p>
+</div>
+{{else}}
+<div class="rowbtns" style="margin-bottom:10px;justify-content:space-between">
+  <form method="get" action="{{if .Subpath}}/{{.Repo.OwnerName}}/{{.Repo.Name}}/src/{{.Branch}}/{{.Subpath}}{{else}}/{{.Repo.OwnerName}}/{{.Repo.Name}}{{end}}" class="rowbtns">
+    <select name="branch" class="branchsel" onchange="this.form.submit()" aria-label="Branch">
+      {{range .Branches}}<option value="{{.Name}}"{{if eq .Name $.Branch}} selected{{end}}>{{.Name}}{{if .IsDefault}} (default){{end}}</option>{{end}}
+    </select>
+  </form>
+  <span class="small muted"><a href="/{{.Repo.OwnerName}}/{{.Repo.Name}}/commits/{{.Branch}}">⑂ {{.Branch}} history</a>{{if .LatestCommit}} · <a class="sha" href="/{{.Repo.OwnerName}}/{{.Repo.Name}}/commit/{{.LatestCommit.Sha}}">{{.LatestCommit.Short}}</a> {{.LatestCommit.Subject}}{{end}}</span>
+</div>
+
+{{if .Subpath}}<div class="crumbs" style="margin-bottom:10px">
+<a href="/{{.Repo.OwnerName}}/{{.Repo.Name}}">{{.Repo.Name}}</a> / {{range $i,$p := splitPath .Subpath}}<span class="faint">/</span> {{$p}}{{end}}
+</div>{{end}}
+
+{{if .TreeError}}<div class="errbox">{{.TreeError}}</div>{{end}}
+<div class="filewrap">
+<table class="filelist" aria-label="Files">
+{{if .Subpath}}<tr><td class="ic">↩</td><td><a href="/{{.Repo.OwnerName}}/{{.Repo.Name}}/src/{{.Branch}}">..</a></td><td></td><td class="sz"></td></tr>{{end}}
+{{range .Entries}}<tr><td class="ic">{{if eq .Type "tree"}}📁{{else}}📄{{end}}</td>
+<td>{{if eq .Type "tree"}}<a href="/{{$.Repo.OwnerName}}/{{$.Repo.Name}}/src/{{$.Branch}}/{{if $.Subpath}}{{$.Subpath}}/{{end}}{{.Name}}">{{.Name}}/</a>{{else}}<a href="/{{$.Repo.OwnerName}}/{{$.Repo.Name}}/blob/{{$.Branch}}/{{if $.Subpath}}{{$.Subpath}}/{{end}}{{.Name}}">{{.Name}}</a>{{end}}</td>
+<td class="mono small faint">{{sha7 .Sha}}</td><td class="sz">{{if ge .Size 0}}{{bytes .Size}}{{end}}</td></tr>
+{{end}}
+{{if not .Entries}}<tr><td colspan="4" class="empty">No files here.</td></tr>{{end}}
+</table></div>
+
+<div class="card clonebox" style="margin-top:14px">
+<label class="small muted" style="flex-basis:100%">Clone / push URL (HTTPS + token)</label>
+<input class="mono" readonly id="cloneurl" value="http://{{.CloneHost}}/{{.Repo.OwnerName}}/{{.Repo.Name}}.git">
+<button class="btn small" type="button" onclick="var i=document.getElementById('cloneurl');i.select();navigator.clipboard&&navigator.clipboard.writeText(i.value);this.textContent='Copied'">Copy</button>
+<a class="btn small" href="/{{.Repo.OwnerName}}/{{.Repo.Name}}/archive/{{.Branch}}.tar.gz">↓ .tar.gz</a>
+<a class="btn small" href="/{{.Repo.OwnerName}}/{{.Repo.Name}}/archive/{{.Branch}}.zip">↓ .zip</a>
+</div>
+
+{{if .ReadmeHTML}}<h2 class="sec">README</h2><div class="card md">{{.ReadmeHTML}}</div>{{end}}
+{{end}}
+{{template "foot" .}}

@@ -1,0 +1,15 @@
+# PocketForge — local, build, and secret artifacts (never commit these)
+data/
+*.db
+*.db-wal
+*.db-shm
+.secret
+.gocache/
+.modcache/
+.cache/
+pocketforge
+pocketforge.exe
+*.exe
+Browser-images/
+*.log
+smoke-data/

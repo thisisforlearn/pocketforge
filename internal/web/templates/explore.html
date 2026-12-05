@@ -1,0 +1,23 @@
+{{template "head" .}}
+<h1 style="font-size:1.4rem">Explore</h1>
+<form method="get" action="/explore" class="rowbtns" style="margin-bottom:16px">
+  <input type="text" name="q" value="{{.Q}}" placeholder="Search repositories, users, code…" style="flex:1;min-width:180px" aria-label="Search">
+  <button class="btn primary" type="submit">Search</button>
+</form>
+{{if .Q}}
+  {{if .Users}}<h2 class="sec">Users</h2>
+  {{range .Users}}<div class="listrow"><span class="avatar">{{initial .Username}}</span><div class="grow"><a class="titlelink" href="/{{.Username}}">@{{.Username}}</a> {{if .DisplayName}}<span class="muted small">{{.DisplayName}}</span>{{end}}</div></div>{{end}}
+  {{end}}
+  {{if .CodeResults}}<h2 class="sec">Code results</h2>
+  {{range .CodeResults}}<div class="card"><a class="titlelink" href="/{{.Repo.OwnerName}}/{{.Repo.Name}}">{{.Repo.OwnerName}}/{{.Repo.Name}}</a>
+  <div class="small muted mono" style="margin-top:6px">{{range .Files}}<div>{{.}}</div>{{end}}</div></div>{{end}}
+  {{end}}
+{{end}}
+<h2 class="sec">{{if .Q}}Repositories matching “{{.Q}}”{{else}}Public repositories{{end}}</h2>
+{{if .Repos}}<div class="card" style="padding:4px 14px">
+{{range .Repos}}<div class="listrow"><span class="avatar">{{initial .OwnerName}}</span>
+<div class="grow"><a class="titlelink" href="/{{.OwnerName}}/{{.Name}}">{{.OwnerName}}/{{.Name}}</a> <span class="badge pub">Public</span>
+<div class="small muted">{{.Description}} · ★ {{.StarCount}} · ⑂ {{.ForkCount}} · {{date .UpdatedAt}}</div></div></div>
+{{end}}</div>
+{{else}}<div class="card empty">No repositories found.</div>{{end}}
+{{template "foot" .}}

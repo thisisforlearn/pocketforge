@@ -1,0 +1,9 @@
+{{template "head" .}}
+<div style="max-width:520px">
+<h1 style="font-size:1.35rem">New organization</h1>
+<p class="muted small">Organizations own repositories as a team. Org admins can create &amp; manage repos under the org name.</p>
+<form method="post"><input type="hidden" name="csrf" value="{{.CSRF}}">
+<div class="field"><label>Organization name *</label><input type="text" name="name" required autocapitalize="none" placeholder="my-team"></div>
+<button class="btn primary" type="submit">Create organization</button>
+</form></div>
+{{template "foot" .}}

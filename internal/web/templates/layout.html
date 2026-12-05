@@ -1,0 +1,67 @@
+{{define "head"}}<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#101214">
+<title>{{.Title}} · {{.SiteName}}</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header class="topbar"><div class="topbar-in">
+  <a class="brand" href="/">Pocket<span class="dot">Forge</span></a>
+  <nav class="nav">
+    <a href="/explore">Explore</a>
+    {{if .User}}<a href="/">Dashboard</a><a href="/new">New repo</a>{{end}}
+    {{if and .User .User.IsAdmin}}<a href="/admin">Admin</a>{{end}}
+  </nav>
+  <form class="topsearch" method="get" action="/explore">
+    <input type="text" name="q" placeholder="Search repos…" value="{{.Q}}" aria-label="Search">
+  </form>
+  <nav class="nav">
+    {{if .User}}
+      <a href="/{{.User.Username}}">@{{.User.Username}}</a>
+      <a href="/settings">Settings</a>
+      <form class="inlineform" method="post" action="/logout"><input type="hidden" name="csrf" value="{{.CSRF}}"><button class="linklike" type="submit">Log out</button></form>
+    {{else}}
+      <a href="/login">Sign in</a>
+      <a href="/register">Sign up</a>
+    {{end}}
+  </nav>
+</div></header>
+<main class="wrap">
+{{if .Flash}}<div class="flash" role="status">{{.Flash}}</div>{{end}}
+{{if .Err}}<div class="errbox" role="alert">{{.Err}}</div>{{end}}
+{{end}}
+{{define "foot"}}</main>
+<footer class="footer">
+  {{.SiteName}} v{{.Version}} — made by <a href="https://github.com/thisisforlearn">Vaibhav</a> · GPL-3.0 · runs happy on a phone
+</footer>
+</body>
+</html>
+{{end}}
+{{define "repotabs"}}
+<nav class="tabs" aria-label="Repository">
+  <a href="/{{.Repo.OwnerName}}/{{.Repo.Name}}" class="{{if eq .Tab "code"}}active{{end}}">Code</a>
+  <a href="/{{.Repo.OwnerName}}/{{.Repo.Name}}/issues" class="{{if eq .Tab "issues"}}active{{end}}">Issues</a>
+  <a href="/{{.Repo.OwnerName}}/{{.Repo.Name}}/pulls" class="{{if eq .Tab "pulls"}}active{{end}}">Pull requests</a>
+  <a href="/{{.Repo.OwnerName}}/{{.Repo.Name}}/releases" class="{{if eq .Tab "releases"}}active{{end}}">Releases</a>
+  <a href="/{{.Repo.OwnerName}}/{{.Repo.Name}}/branches" class="{{if eq .Tab "branches"}}active{{end}}">Branches</a>
+  {{if .CanAdmin}}<a href="/{{.Repo.OwnerName}}/{{.Repo.Name}}/settings" class="{{if eq .Tab "settings"}}active{{end}}">Settings</a>{{end}}
+</nav>
+{{end}}
+{{define "repohead"}}
+<div class="repohead">
+  <span class="avatar" aria-hidden="true">{{initial .Repo.OwnerName}}</span>
+  <div style="flex:1;min-width:200px">
+    <h1><a href="/{{.Repo.OwnerName}}">{{.Repo.OwnerName}}</a> / <a href="/{{.Repo.OwnerName}}/{{.Repo.Name}}">{{.Repo.Name}}</a>
+    {{if eq .Repo.Visibility "private"}}<span class="badge pri">Private</span>{{else}}<span class="badge pub">Public</span>{{end}}
+    {{if .Repo.ForkedFromID}}<span class="badge">fork</span>{{end}}</h1>
+    {{if .Repo.Description}}<div class="muted small" style="margin-top:3px">{{.Repo.Description}}</div>{{end}}
+  </div>
+  <div class="rowbtns">
+    {{if .User}}<form method="post" action="/{{.Repo.OwnerName}}/{{.Repo.Name}}/star"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="back" value="{{.Back}}"><button class="btn small" type="submit">{{if .Starred}}★ Starred{{else}}☆ Star{{end}} <span class="count">{{.Repo.StarCount}}</span></button></form>{{else}}<span class="badge">★ {{.Repo.StarCount}}</span>{{end}}
+    {{if .User}}<a class="btn small" href="/{{.Repo.OwnerName}}/{{.Repo.Name}}/fork">⑂ Fork <span class="count">{{.Repo.ForkCount}}</span></a>{{end}}
+  </div>
+</div>
+{{end}}

@@ -1,0 +1,546 @@
+package web
+
+import (
+	"bytes"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"os/exec"
+	"strconv"
+	"strings"
+
+	"pocketforge/internal/gitops"
+	"pocketforge/internal/store"
+)
+
+func execGit(bare string, args ...string) (string, string, error) {
+	full := append([]string{"--git-dir", bare}, args...)
+	cmd := exec.Command("git", full...)
+	var out, errb bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &errb
+	err := cmd.Run()
+	return out.String(), errb.String(), err
+}
+
+func copyBuffer(w io.Writer, r io.Reader) (int64, error) {
+	buf := make([]byte, 256<<10)
+	return io.CopyBuffer(w, r, buf)
+}
+
+// ---------- explore / search ----------
+
+func (s *Server) handleExplore(w http.ResponseWriter, r *http.Request) {
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	data := map[string]any{"Title": "Explore", "Q": q}
+	if q == "" {
+		repos, _ := s.store.ListPublicRepos(50)
+		data["Repos"] = repos
+	} else {
+		repos, _ := s.store.SearchRepos(q, 50)
+		data["Repos"] = repos
+		users, _ := s.store.SearchUsers(q, 20)
+		data["Users"] = users
+		data["CodeResults"] = s.searchCode(r, q)
+	}
+	s.render(w, r, "explore.html", data)
+}
+
+type codeHit struct {
+	Repo  *store.Repo
+	Files []string
+}
+
+func (s *Server) searchCode(r *http.Request, q string) []codeHit {
+	if q == "" {
+		return nil
+	}
+	repos, _ := s.store.ListPublicRepos(20)
+	var hits []codeHit
+	u := s.currentUser(r)
+	for _, repo := range repos {
+		if !s.store.CanRead(repo, u) {
+			continue
+		}
+		if len(hits) >= 10 {
+			break
+		}
+		bare := s.BarePath(repo)
+		if gitops.IsEmpty(bare) {
+			continue
+		}
+		branch := gitops.DefaultBranch(bare)
+		// git grep -l -i -e q branch -- ; cap output
+		cmd := exec.Command("git", "--git-dir", bare, "grep", "-l", "-i", "-e", q, branch, "--")
+		out, err := cmd.Output()
+		if err != nil && len(out) == 0 {
+			continue
+		}
+		files := []string{}
+		for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+			line = strings.TrimSpace(line)
+			if line == "" {
+				continue
+			}
+			// output format "branch:file" when ref given
+			if idx := strings.Index(line, ":"); idx >= 0 {
+				line = line[idx+1:]
+			}
+			files = append(files, line)
+			if len(files) >= 5 {
+				break
+			}
+		}
+		if len(files) > 0 {
+			hits = append(hits, codeHit{Repo: repo, Files: files})
+		}
+	}
+	return hits
+}
+
+// ---------- issues ----------
+
+func (s *Server) handleIssues(w http.ResponseWriter, r *http.Request, owner, name string, rest []string) {
+	repo, ok := s.loadRepo(w, r, owner, name)
+	if !ok {
+		return
+	}
+	u := s.currentUser(r)
+	// rest[0] == "issues"
+	if len(rest) == 1 {
+		// list / new (POST create)
+		if r.Method == http.MethodPost {
+			if u == nil {
+				s.requireLogin(w, r)
+				return
+			}
+			s.form(w, r)
+			if !s.checkCSRF(w, r) {
+				return
+			}
+			title := strings.TrimSpace(r.FormValue("title"))
+			if title == "" {
+				redirect(w, r, "/"+repo.OwnerName+"/"+repo.Name+"/issues?err=Title+required")
+				return
+			}
+			issue, err := s.store.CreateIssue(repo.ID, u.ID, title, r.FormValue("body"))
+			if err != nil {
+				http.Error(w, "create failed", 500)
+				return
+			}
+			s.fireWebhooks(repo, "issues", map[string]any{"event": "issues", "repo": repo.OwnerName + "/" + repo.Name, "issue": issue.Number, "title": issue.Title})
+			redirect(w, r, fmt.Sprintf("/%s/%s/issues/%d", repo.OwnerName, repo.Name, issue.Number))
+			return
+		}
+		state := r.URL.Query().Get("state")
+		if state == "" {
+			state = "open"
+		}
+		issues, _ := s.store.ListIssues(repo.ID, state)
+		allIssues, _ := s.store.ListIssues(repo.ID, "all")
+		openCount, closedCount := 0, 0
+		for _, i := range allIssues {
+			if i.State == "open" {
+				openCount++
+			} else {
+				closedCount++
+			}
+		}
+		data := s.repoViewData(repo, u)
+		data["Title"] = "Issues · " + repo.OwnerName + "/" + repo.Name
+		data["Issues"] = issues
+		data["StateFilter"] = state
+		data["OpenCount"] = openCount
+		data["ClosedCount"] = closedCount
+		s.render(w, r, "issues.html", data)
+		return
+	}
+	// /issues/{n}
+	num, err := strconv.ParseInt(rest[1], 10, 64)
+	if err != nil {
+		http.Error(w, "bad issue number", 400)
+		return
+	}
+	issue, err := s.store.IssueByNumber(repo.ID, num)
+	if err != nil {
+		http.Error(w, "issue not found", 404)
+		return
+	}
+	if r.Method == http.MethodPost {
+		if u == nil {
+			s.requireLogin(w, r)
+			return
+		}
+		s.form(w, r)
+		if !s.checkCSRF(w, r) {
+			return
+		}
+		switch r.FormValue("action") {
+		case "comment":
+			body := strings.TrimSpace(r.FormValue("body"))
+			if body != "" {
+				_ = s.store.CreateComment("issue", issue.ID, u.ID, body)
+			}
+			redirect(w, r, fmt.Sprintf("/%s/%s/issues/%d#comments", repo.OwnerName, repo.Name, issue.Number))
+			return
+		case "close":
+			if u.ID == issue.AuthorID || s.store.CanWrite(repo, u) {
+				_ = s.store.SetIssueState(issue.ID, "closed")
+			}
+			redirect(w, r, fmt.Sprintf("/%s/%s/issues/%d", repo.OwnerName, repo.Name, issue.Number))
+			return
+		case "reopen":
+			if u.ID == issue.AuthorID || s.store.CanWrite(repo, u) {
+				_ = s.store.SetIssueState(issue.ID, "open")
+			}
+			redirect(w, r, fmt.Sprintf("/%s/%s/issues/%d", repo.OwnerName, repo.Name, issue.Number))
+			return
+		}
+	}
+	comments, _ := s.store.ListComments("issue", issue.ID)
+	data := s.repoViewData(repo, u)
+	data["Title"] = fmt.Sprintf("#%d %s · %s/%s", issue.Number, issue.Title, repo.OwnerName, repo.Name)
+	data["Issue"] = issue
+	data["Comments"] = comments
+	data["CanModerate"] = u != nil && (u.ID == issue.AuthorID || s.store.CanWrite(repo, u))
+	s.render(w, r, "issue.html", data)
+}
+
+// ---------- pull requests ----------
+
+func (s *Server) listForks(repo *store.Repo) []*store.Repo {
+	rows, err := s.store.DB.Query(`SELECT `+`id`+` FROM repos WHERE forked_from_id=? ORDER BY id`, repo.ID)
+	if err != nil {
+		return nil
+	}
+	// Collect IDs and close rows BEFORE RepoByID: with MaxOpenConns(1) a
+	// nested query on the held connection deadlocks forever.
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err == nil {
+			ids = append(ids, id)
+		}
+	}
+	rows.Close()
+	var out []*store.Repo
+	for _, id := range ids {
+		if rp, err := s.store.RepoByID(id); err == nil {
+			out = append(out, rp)
+		}
+	}
+	return out
+}
+
+func (s *Server) handlePulls(w http.ResponseWriter, r *http.Request, owner, name string, rest []string) {
+	repo, ok := s.loadRepo(w, r, owner, name)
+	if !ok {
+		return
+	}
+	u := s.currentUser(r)
+	if len(rest) == 1 {
+		// list
+		state := r.URL.Query().Get("state")
+		if state == "" {
+			state = "open"
+		}
+		pulls, _ := s.store.ListPulls(repo.ID, state)
+		// fill SourceOwner for same-repo
+		for _, p := range pulls {
+			if p.SourceRepoID == repo.ID {
+				p.SourceOwner = repo.OwnerName
+				p.SourceName = repo.Name
+			}
+		}
+		data := s.repoViewData(repo, u)
+		data["Title"] = "Pull requests · " + repo.OwnerName + "/" + repo.Name
+		data["Pulls"] = pulls
+		data["StateFilter"] = state
+		s.render(w, r, "pulls.html", data)
+		return
+	}
+	if len(rest) >= 2 && rest[1] == "new" {
+		s.handleNewPull(w, r, repo, u)
+		return
+	}
+	// /pulls/{n}
+	num, err := strconv.ParseInt(rest[1], 10, 64)
+	if err != nil {
+		http.Error(w, "bad pull number", 400)
+		return
+	}
+	pull, err := s.store.PullByNumber(repo.ID, num)
+	if err != nil {
+		http.Error(w, "pull request not found", 404)
+		return
+	}
+	if pull.SourceRepoID == repo.ID {
+		pull.SourceOwner = repo.OwnerName
+		pull.SourceName = repo.Name
+	}
+	bare := s.BarePath(repo)
+	sourceBare := bare
+	sameRepo := pull.SourceRepoID == repo.ID
+	if !sameRepo {
+		if srcRepo, err := s.store.RepoByID(pull.SourceRepoID); err == nil {
+			sourceBare = s.BarePath(srcRepo)
+			if pull.SourceOwner == "" {
+				pull.SourceOwner = srcRepo.OwnerName
+			}
+			if pull.SourceName == "" {
+				pull.SourceName = srcRepo.Name
+			}
+		}
+	}
+	// ensure head ref in target for diff/merge
+	headRef := "refs/heads/" + pull.SourceBranch
+	if pull.State == "open" || pull.State == "closed" {
+		if ref, err := gitops.EnsurePRRef(bare, sourceBare, pull.SourceBranch, sameRepo); err == nil {
+			headRef = ref
+		}
+	}
+	data := s.repoViewData(repo, u)
+	data["Title"] = fmt.Sprintf("#%d %s · %s/%s", pull.Number, pull.Title, repo.OwnerName, repo.Name)
+	data["Pull"] = pull
+	data["CanWrite"] = s.store.CanWrite(repo, u)
+	data["SameRepo"] = sameRepo
+	data["HeadRef"] = headRef
+	if headRef != "" {
+		if stat, err := gitops.DiffStat(bare, pull.TargetBranch, headRef); err == nil {
+			data["DiffStat"] = stat
+		}
+		if diff, trunc, err := gitops.DiffBetween(bare, pull.TargetBranch, headRef, 256<<10); err == nil {
+			data["Diff"] = diff
+			data["DiffTruncated"] = trunc
+		}
+	}
+	if r.Method == http.MethodPost {
+		s.handlePullAction(w, r, repo, pull, u, headRef)
+		return
+	}
+	comments, _ := s.store.ListComments("pull", pull.ID)
+	data["Comments"] = comments
+	s.render(w, r, "pull.html", data)
+}
+
+func (s *Server) handlePullAction(w http.ResponseWriter, r *http.Request, repo *store.Repo, pull *store.Pull, u *store.User, headRef string) {
+	if u == nil {
+		s.requireLogin(w, r)
+		return
+	}
+	s.form(w, r)
+	if !s.checkCSRF(w, r) {
+		return
+	}
+	back := fmt.Sprintf("/%s/%s/pulls/%d", repo.OwnerName, repo.Name, pull.Number)
+	switch r.FormValue("action") {
+	case "comment":
+		body := strings.TrimSpace(r.FormValue("body"))
+		if body != "" {
+			_ = s.store.CreateComment("pull", pull.ID, u.ID, body)
+		}
+		redirect(w, r, back+"#comments")
+	case "close":
+		if u.ID == pull.AuthorID || s.store.CanWrite(repo, u) {
+			_ = s.store.SetPullState(pull.ID, "closed")
+			gitops.CleanupPRRef(s.BarePath(repo))
+		}
+		redirect(w, r, back)
+	case "merge":
+		if !s.store.CanWrite(repo, u) {
+			http.Error(w, "forbidden", 403)
+			return
+		}
+		if pull.State != "open" {
+			redirect(w, r, back+"?err=Pull+is+not+open")
+			return
+		}
+		bare := s.BarePath(repo)
+		authorName := u.Username
+		authorEmail := u.Email
+		if authorEmail == "" {
+			authorEmail = u.Username + "@pocketforge.local"
+		}
+		mergeSha, err := gitops.MergePR(bare, headRef, pull.TargetBranch, fmt.Sprintf("Merge pull request #%d: %s", pull.Number, pull.Title), authorName, authorEmail)
+		if err != nil {
+			log.Printf("merge PR #%d failed: %v", pull.Number, err)
+			redirect(w, r, back+"?err="+escapeMsg("Merge+failed:+conflict+or+error.+See+server+log."))
+			return
+		}
+		_ = s.store.SetPullMerged(pull.ID, u.ID, mergeSha)
+		gitops.CleanupPRRef(bare)
+		_ = s.store.TouchRepo(repo.ID)
+		s.fireWebhooks(repo, "pull_request", map[string]any{"event": "pull_request", "action": "merged", "repo": repo.OwnerName + "/" + repo.Name, "number": pull.Number, "merge_commit": mergeSha})
+		redirect(w, r, back+"?msg=Merged")
+	default:
+		http.Error(w, "unknown action", 400)
+	}
+}
+
+func escapeMsg(s string) string { return strings.ReplaceAll(s, " ", "%20") }
+
+func (s *Server) handleNewPull(w http.ResponseWriter, r *http.Request, repo *store.Repo, u *store.User) {
+	bare := s.BarePath(repo)
+	targetBranches, _ := gitops.ListBranches(bare)
+	// candidate head repos: same repo + forks + repos owned by user that are forks of target
+	candidates := []*store.Repo{repo}
+	for _, f := range s.listForks(repo) {
+		if s.store.CanRead(f, u) {
+			candidates = append(candidates, f)
+		}
+	}
+	if u != nil {
+		myRepos, _ := s.store.ReposForUser(u.ID)
+		for _, mr := range myRepos {
+			if mr.ID == repo.ID {
+				continue
+			}
+			dup := false
+			for _, c := range candidates {
+				if c.ID == mr.ID {
+					dup = true
+				}
+			}
+			if !dup {
+				candidates = append(candidates, mr)
+			}
+		}
+	}
+	// selected params (GET preview or POST)
+	q := r.URL.Query()
+	baseBranch := q.Get("base_branch")
+	headRepoID := q.Get("head_repo_id")
+	headBranch := q.Get("head_branch")
+	if baseBranch == "" {
+		baseBranch = repo.DefaultBranch
+	}
+	var headRepo *store.Repo
+	if r.Method == http.MethodPost {
+		s.form(w, r)
+		// values may come from form body instead of query
+		if v := r.FormValue("base_branch"); v != "" {
+			baseBranch = v
+		}
+		if v := r.FormValue("head_repo_id"); v != "" {
+			headRepoID = v
+		}
+		if v := r.FormValue("head_branch"); v != "" {
+			headBranch = v
+		}
+	} else {
+		// also allow form query echo
+	}
+	if headRepoID == "" {
+		headRepo = repo
+		headRepoID = fmt.Sprintf("%d", repo.ID)
+	} else {
+		id, _ := strconv.ParseInt(headRepoID, 10, 64)
+		if rp, err := s.store.RepoByID(id); err == nil {
+			headRepo = rp
+		} else {
+			headRepo = repo
+		}
+	}
+	var headBranches []gitops.Branch
+	if headRepo != nil {
+		headBranches, _ = gitops.ListBranches(s.BarePath(headRepo))
+		if headBranch == "" && len(headBranches) > 0 {
+			for _, b := range headBranches {
+				if b.Name != baseBranch {
+					headBranch = b.Name
+					break
+				}
+			}
+			if headBranch == "" {
+				headBranch = headBranches[0].Name
+			}
+		}
+	}
+	data := s.repoViewData(repo, u)
+	data["Title"] = "New pull request · " + repo.OwnerName + "/" + repo.Name
+	data["TargetBranches"] = targetBranches
+	data["HeadBranches"] = headBranches
+	data["Candidates"] = candidates
+	data["BaseBranch"] = baseBranch
+	data["HeadBranch"] = headBranch
+	data["HeadRepo"] = headRepo
+	data["HeadRepoID"] = headRepoID
+
+	// preview diff if both branches present
+	var headRef string
+	if headBranch != "" && baseBranch != "" {
+		sameRepo := headRepo != nil && headRepo.ID == repo.ID
+		sourceBare := bare
+		if headRepo != nil {
+			sourceBare = s.BarePath(headRepo)
+		}
+		if ref, err := gitops.EnsurePRRef(bare, sourceBare, headBranch, sameRepo); err == nil {
+			headRef = ref
+			if stat, err := gitops.DiffStat(bare, baseBranch, headRef); err == nil {
+				data["DiffStat"] = stat
+			}
+			if diff, trunc, err := gitops.DiffBetween(bare, baseBranch, headRef, 128<<10); err == nil {
+				data["Diff"] = diff
+				data["DiffTruncated"] = trunc
+			}
+		}
+		data["HeadRef"] = headRef
+	}
+
+	if r.Method == http.MethodPost {
+		if u == nil {
+			s.requireLogin(w, r)
+			return
+		}
+		if !s.checkCSRF(w, r) {
+			return
+		}
+		// preview-only submit?
+		if r.FormValue("action") == "preview" {
+			s.render(w, r, "newpull.html", data)
+			return
+		}
+		title := strings.TrimSpace(r.FormValue("title"))
+		baseBranch = r.FormValue("base_branch")
+		headBranch = r.FormValue("head_branch")
+		if title == "" || baseBranch == "" || headBranch == "" {
+			data["Err"] = "Title, base and head branches are required."
+			s.render(w, r, "newpull.html", data)
+			return
+		}
+		if headRepo == nil {
+			data["Err"] = "Invalid head repository."
+			s.render(w, r, "newpull.html", data)
+			return
+		}
+		// validate head branch exists in head repo
+		if _, err := gitops.HeadSha(s.BarePath(headRepo), headBranch); err != nil {
+			data["Err"] = "Head branch not found."
+			s.render(w, r, "newpull.html", data)
+			return
+		}
+		if headRepo.ID == repo.ID && headBranch == baseBranch {
+			data["Err"] = "Head and base branches are the same."
+			s.render(w, r, "newpull.html", data)
+			return
+		}
+		// permissions: can read both target and head; head must be same/fork/owned by author
+		eligible := headRepo.ID == repo.ID || (headRepo.ForkedFromID != nil && *headRepo.ForkedFromID == repo.ID) || (headRepo.OwnerKind == "user" && headRepo.OwnerID == u.ID) || s.store.CanWrite(headRepo, u)
+		if !eligible {
+			data["Err"] = "Head repository is not eligible (must be this repo, a fork of it, or yours)."
+			s.render(w, r, "newpull.html", data)
+			return
+		}
+		pull, err := s.store.CreatePull(repo.ID, headRepo.ID, headBranch, baseBranch, u.ID, title, r.FormValue("body"))
+		if err != nil {
+			data["Err"] = "Could not create pull request."
+			s.render(w, r, "newpull.html", data)
+			return
+		}
+		s.fireWebhooks(repo, "pull_request", map[string]any{"event": "pull_request", "action": "opened", "repo": repo.OwnerName + "/" + repo.Name, "number": pull.Number, "title": pull.Title})
+		redirect(w, r, fmt.Sprintf("/%s/%s/pulls/%d", repo.OwnerName, repo.Name, pull.Number))
+		return
+	}
+	s.render(w, r, "newpull.html", data)
+}

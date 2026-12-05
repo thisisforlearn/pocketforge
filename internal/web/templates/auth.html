@@ -1,0 +1,28 @@
+{{template "head" .}}
+<div style="max-width:420px;margin:24px auto">
+<div class="card">
+{{if eq .Mode "login"}}
+<h1 style="margin-top:0;font-size:1.3rem">Sign in</h1>
+<form method="post" action="/login">
+  <input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="next" value="{{.Next}}">
+  <div class="field"><label for="u">Username</label><input id="u" type="text" name="username" required autocomplete="username" autocapitalize="none"></div>
+  <div class="field"><label for="p">Password</label><input id="p" type="password" name="password" required autocomplete="current-password"></div>
+  <button class="btn primary" style="width:100%" type="submit">Sign in</button>
+</form>
+<p class="small muted">No account? <a href="/register">Sign up</a></p>
+<p class="small faint">For <span class="mono">git push</span>, use a personal token from Settings as your password.</p>
+{{else}}
+<h1 style="margin-top:0;font-size:1.3rem">Create account</h1>
+{{if .FirstRun}}<div class="flash">First account on this instance — you become the admin.</div>{{end}}
+<form method="post" action="/register">
+  <input type="hidden" name="csrf" value="{{.CSRF}}">
+  <div class="field"><label for="u">Username</label><input id="u" type="text" name="username" required autocomplete="username" autocapitalize="none" placeholder="yourname"><div class="hint">3–32 chars: lowercase letters, digits, hyphens.</div></div>
+  <div class="field"><label for="e">Email <span class="faint">(optional)</span></label><input id="e" type="email" name="email" autocomplete="email"></div>
+  <div class="field"><label for="p">Password</label><input id="p" type="password" name="password" required minlength="8" autocomplete="new-password"><div class="hint">At least 8 characters.</div></div>
+  <button class="btn primary" style="width:100%" type="submit">Sign up</button>
+</form>
+<p class="small muted">Already registered? <a href="/login">Sign in</a></p>
+<p class="small faint">Anyone can sign up and fork public projects. Creating original repositories needs admin approval (Settings → ask admin, or admin panel).</p>
+{{end}}
+</div></div>
+{{template "foot" .}}

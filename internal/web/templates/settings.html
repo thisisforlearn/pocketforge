@@ -1,0 +1,29 @@
+{{template "head" .}}
+<h1 style="font-size:1.35rem">Settings — @{{.User.Username}}</h1>
+<div class="card"><h2 class="sec" style="margin-top:0">Profile</h2>
+<form method="post"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="action" value="profile">
+<div class="field"><label>Display name</label><input type="text" name="display_name" value="{{.Profile.DisplayName}}"></div>
+<div class="field"><label>Bio</label><textarea name="bio" style="min-height:70px">{{.Profile.Bio}}</textarea></div>
+<button class="btn primary" type="submit">Save profile</button></form>
+<div class="kv" style="margin-top:14px">
+<span class="muted">Repo creation</span><span>{{if or .User.IsAdmin .User.CanCreateRepo}}✅ allowed{{else}}⏳ needs admin approval (forks always allowed){{end}}</span>
+<span class="muted">Admin</span><span>{{if .User.IsAdmin}}yes{{else}}no{{end}}</span>
+<span class="muted">Joined</span><span>{{date .Profile.CreatedAt}}</span>
+</div></div>
+
+<div class="card"><h2 class="sec" style="margin-top:0">Change password</h2>
+<form method="post"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="action" value="password">
+<div class="field"><label>Current password</label><input type="password" name="current" required autocomplete="current-password"></div>
+<div class="field"><label>New password</label><input type="password" name="password" required minlength="8" autocomplete="new-password"></div>
+<button class="btn" type="submit">Change password</button></form></div>
+
+<div class="card"><h2 class="sec" style="margin-top:0">Personal access tokens</h2>
+<p class="small muted">Use a token as your <span class="mono">git push</span> password: <span class="mono">git push http://host/owner/repo.git</span> → username = your username, password = token. Tokens are shown once — copy it now.</p>
+{{if .NewToken}}<div class="flash"><div class="small">New token (copy it now, it won't be shown again):</div><div class="mono" style="word-break:break-all;font-size:1.02rem;margin-top:6px">{{.NewToken}}</div></div>{{end}}
+{{if .Tokens}}<table class="simple">{{range .Tokens}}<tr><td>{{.Name}}</td><td class="small faint">{{date .CreatedAt}}{{if .LastUsed}} · last used {{datetime .LastUsed}}{{else}} · never used{{end}}</td>
+<td style="text-align:right"><form class="inlineform" method="post"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="action" value="revoke"><input type="hidden" name="token_id" value="{{.ID}}"><button class="btn small danger" type="submit">Revoke</button></form></td></tr>{{end}}</table>{{else}}<p class="muted small">No tokens yet.</p>{{end}}
+<hr class="sep">
+<form method="post" class="rowbtns"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="action" value="token">
+<input type="text" name="name" placeholder="Token name (e.g. laptop)" required style="flex:1;min-width:160px">
+<button class="btn primary" type="submit">Create token</button></form></div>
+{{template "foot" .}}

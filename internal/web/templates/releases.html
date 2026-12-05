@@ -1,0 +1,31 @@
+{{template "head" .}}
+{{template "repohead" .}}
+{{template "repotabs" .}}
+<h1 style="font-size:1.3rem">Releases</h1>
+{{if .Releases}}<div class="card" style="padding:4px 14px">
+{{range .Releases}}<div class="listrow"><div class="grow">
+<span class="mono titlelink" style="font-size:1.05rem">{{.Tag}}</span>{{if .Name}} <span class="muted">— {{.Name}}</span>{{end}}
+<div class="small faint">by @{{.Author}} · {{date .CreatedAt}}</div>
+{{if .Notes}}<div class="md small" style="margin-top:6px">{{.Notes | md}}</div>{{end}}
+<div class="rowbtns" style="margin-top:8px">
+<a class="btn small" href="/{{$.Repo.OwnerName}}/{{$.Repo.Name}}/archive/{{.Tag}}.tar.gz">↓ Source (.tar.gz)</a>
+<a class="btn small" href="/{{$.Repo.OwnerName}}/{{$.Repo.Name}}/archive/{{.Tag}}.zip">↓ Source (.zip)</a>
+{{if $.CanWrite}}<form class="inlineform" method="post" onsubmit="return confirm('Delete release {{.Tag}} (and its git tag)?')"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="action" value="delete"><input type="hidden" name="tag" value="{{.Tag}}"><button class="btn small danger" type="submit">Delete</button></form>{{end}}
+</div></div></div>{{end}}
+</div>{{else}}<div class="card empty">No releases yet.</div>{{end}}
+
+{{if .Tags}}<h2 class="sec">Git tags</h2><div class="card" style="padding:4px 14px">
+{{range .Tags}}<div class="listrow"><div class="grow"><span class="mono">{{.Name}}</span> <span class="faint small mono">{{sha7 .Sha}}</span></div>
+<div class="rowbtns"><a class="btn small" href="/{{$.Repo.OwnerName}}/{{$.Repo.Name}}/archive/{{.Name}}.tar.gz">↓ .tar.gz</a></div></div>{{end}}
+</div>{{end}}
+
+{{if .CanWrite}}<div class="card"><h2 class="sec" style="margin-top:0">Create release</h2>
+<form method="post">
+<input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="action" value="create">
+<div class="field"><label>Tag *</label><input type="text" name="tag" required placeholder="v1.0.0"></div>
+<div class="field"><label>Release name</label><input type="text" name="name" placeholder="Optional title"></div>
+<div class="field"><label>Target branch / commit</label><input type="text" name="target" placeholder="main (default branch)"><div class="hint">Branch name or full commit SHA. A git tag is created if it does not exist.</div></div>
+<div class="field"><label>Notes</label><textarea name="notes" placeholder="Markdown supported"></textarea></div>
+<button class="btn primary" type="submit">Create release</button>
+</form></div>{{end}}
+{{template "foot" .}}

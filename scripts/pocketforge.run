@@ -1,0 +1,50 @@
+#!/data/data/com.termux/files/usr/bin/sh
+# shellcheck shell=sh
+# PocketForge -- runit run script.
+#
+# Install:
+#   mkdir -p $PREFIX/var/service/pocketforge
+#   cp scripts/pocketforge.run $PREFIX/var/service/pocketforge/run
+#   chmod +x $PREFIX/var/service/pocketforge/run
+#   sv-enable pocketforge
+# (scripts/install-termux.sh does all of this for you.)
+#
+# runit restarts this script if pocketforge exits -- the loop guard is
+# runit itself, so there is deliberately no retry loop here; we just exec.
+#
+# Environment overrides (set them in the environment of runsvdir, or edit
+# the defaults below):
+#   GOMEMLIMIT            Go soft memory limit (Realme 6 / 8 GB phone)
+#   POCKETFORGE_DATA_DIR  Data directory (default ~/pocketforge/data)
+#   POCKETFORGE_ADDR      Listen address (default :8080)
+#
+# Keep the project in Termux home (~), NEVER on /sdcard: symlinks, exec
+# permission and locking break there.
+
+HOME="${HOME:-/data/data/com.termux/files/home}"
+export HOME
+
+# Sane PATH for the optional wake-lock lookup under runsv (usually inherited).
+PREFIX="${PREFIX:-/data/data/com.termux/files/usr}"
+PATH="$PREFIX/bin:${PATH:-/system/bin}"
+export PREFIX PATH
+
+# Wake lock (optional): termux-wake-lock comes from termux-api, wake-lock is
+# the fallback name used by some setups. Guarded so a missing binary, or a
+# failed wake-lock request, never blocks startup.
+if command -v termux-wake-lock >/dev/null 2>&1; then
+    termux-wake-lock >/dev/null 2>&1 || true
+elif command -v wake-lock >/dev/null 2>&1; then
+    wake-lock >/dev/null 2>&1 || true
+fi
+
+cd ~/pocketforge || exit 1
+
+export GOMEMLIMIT="${GOMEMLIMIT:-200MiB}"
+export POCKETFORGE_DATA_DIR="${POCKETFORGE_DATA_DIR:-$HOME/pocketforge/data}"
+export POCKETFORGE_ADDR="${POCKETFORGE_ADDR:-:8080}"
+
+mkdir -p "$POCKETFORGE_DATA_DIR" || true
+
+# exec replaces this shell; runit supervises ./pocketforge itself.
+exec ./pocketforge

@@ -1,0 +1,42 @@
+{{template "head" .}}
+{{template "repohead" .}}
+{{template "repotabs" .}}
+<h1 style="font-size:1.3rem">Repository settings</h1>
+
+<div class="card"><h2 class="sec" style="margin-top:0">General</h2>
+<form method="post"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="action" value="general">
+<div class="field"><label>Description</label><input type="text" name="description" value="{{.Repo.Description}}"></div>
+<div class="field"><label>Visibility</label><select name="visibility">
+<option value="public"{{if eq .Repo.Visibility "public"}} selected{{end}}>Public</option>
+<option value="private"{{if eq .Repo.Visibility "private"}} selected{{end}}>Private</option></select></div>
+<div class="field"><label>Default branch</label>
+<select name="default_branch">{{range .Branches}}<option value="{{.Name}}"{{if eq .Name $.Repo.DefaultBranch}} selected{{end}}>{{.Name}}</option>{{end}}
+<option value="main">main</option></select></div>
+<button class="btn primary" type="submit">Save changes</button></form></div>
+
+<div class="card"><h2 class="sec" style="margin-top:0">Collaborators</h2>
+{{if .Collaborators}}<table class="simple">{{range $i,$c := .Collaborators}}<tr><td><a href="/{{$c.Username}}">@{{$c.Username}}</a></td><td><span class="badge">{{index $.CollabPerms $i}}</span></td>
+<td style="text-align:right"><form class="inlineform" method="post"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="action" value="collab_remove"><input type="hidden" name="user_id" value="{{$c.ID}}"><button class="btn small danger" type="submit">Remove</button></form></td></tr>{{end}}</table>{{else}}<p class="muted small">No collaborators yet.</p>{{end}}
+<hr class="sep">
+<form method="post" class="rowbtns"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="action" value="collab_add">
+<input type="text" name="username" required placeholder="username" style="flex:1;min-width:140px" autocapitalize="none">
+<select name="permission" style="width:auto"><option value="read">read</option><option value="write">write (push)</option><option value="admin">admin</option></select>
+<button class="btn" type="submit">Add</button></form></div>
+
+<div class="card"><h2 class="sec" style="margin-top:0">Webhooks</h2>
+<p class="small muted">Events: <span class="mono">push, pull_request, issues, release, fork</span> (comma-separated, or <span class="mono">*</span> for all). Requests are POST JSON with header <span class="mono">X-PocketForge-Event</span> and optional <span class="mono">X-Hub-Signature-256</span>.</p>
+{{if .Webhooks}}<table class="simple">{{range .Webhooks}}<tr><td class="mono small" style="word-break:break-all">{{.URL}}</td><td><span class="badge">{{.Events}}</span></td>
+<td style="text-align:right"><form class="inlineform" method="post"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="action" value="hook_delete"><input type="hidden" name="hook_id" value="{{.ID}}"><button class="btn small danger" type="submit">Delete</button></form></td></tr>{{end}}</table>{{else}}<p class="muted small">No webhooks.</p>{{end}}
+<hr class="sep">
+<form method="post"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="action" value="hook_add">
+<div class="field"><label>Payload URL *</label><input type="url" name="url" required placeholder="https://example.com/hook"></div>
+<div class="field"><label>Secret (optional)</label><input type="text" name="secret"></div>
+<div class="field"><label>Events</label><input type="text" name="events" value="*"></div>
+<button class="btn" type="submit">Add webhook</button></form></div>
+
+<div class="card" style="border-color:#5a2b27"><h2 class="sec" style="margin-top:0;color:#ff8f88">Danger zone</h2>
+<p class="small muted">Delete this repository and all its issues, pull requests and history. This cannot be undone. Type <span class="mono">{{.Repo.Name}}</span> to confirm.</p>
+<form method="post" onsubmit="return confirm('Permanently delete this repository?')"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="action" value="delete">
+<div class="field"><input type="text" name="confirm" placeholder="{{.Repo.Name}}" required autocapitalize="none"></div>
+<button class="btn danger" type="submit">Delete repository</button></form></div>
+{{template "foot" .}}

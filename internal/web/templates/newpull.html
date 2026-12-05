@@ -1,0 +1,29 @@
+{{template "head" .}}
+{{template "repohead" .}}
+{{template "repotabs" .}}
+<h1 style="font-size:1.3rem">New pull request</h1>
+{{if .Err}}<div class="errbox">{{.Err}}</div>{{end}}
+<form method="post" action="/{{.Repo.OwnerName}}/{{.Repo.Name}}/pulls/new">
+<input type="hidden" name="csrf" value="{{.CSRF}}">
+<div class="grid2">
+<div class="field"><label>Base branch (into)</label>
+<select name="base_branch">{{range .TargetBranches}}<option value="{{.Name}}"{{if eq .Name $.BaseBranch}} selected{{end}}>{{.Name}}</option>{{end}}</select></div>
+<div class="field"><label>Head repository</label>
+<select name="head_repo_id" onchange="this.form.action='/{{.Repo.OwnerName}}/{{.Repo.Name}}/pulls/new?preview=1';this.form.submit()">
+{{range .Candidates}}<option value="{{.ID}}"{{if eq .ID $.HeadRepo.ID}} selected{{end}}>{{.OwnerName}}/{{.Name}}</option>{{end}}
+</select></div>
+</div>
+<div class="field"><label>Head branch (from)</label>
+<select name="head_branch">{{range .HeadBranches}}<option value="{{.Name}}"{{if eq .Name $.HeadBranch}} selected{{end}}>{{.Name}}</option>{{end}}</select></div>
+<div class="rowbtns" style="margin-bottom:14px">
+<button class="btn" type="submit" name="action" value="preview">Preview diff</button>
+</div>
+<div class="field"><label>Title *</label><input type="text" name="title" required placeholder="Short description of the change"></div>
+<div class="field"><label>Description</label><textarea name="body" placeholder="What does this change and why? (Markdown supported)"></textarea></div>
+<button class="btn primary" type="submit" name="action" value="create">Open pull request</button>
+</form>
+
+{{if .DiffStat}}<h2 class="sec">Preview — files changed</h2><div class="codebox"><pre class="diff">{{.DiffStat}}</pre></div>{{end}}
+{{if .Diff}}<h2 class="sec">Preview — diff</h2><div class="codebox diff">{{range splitLines .Diff}}<div class="{{diffClass .}}">{{.}}</div>{{end}}</div>
+{{if .DiffTruncated}}<p class="hint">Diff truncated. Clone to see all.</p>{{end}}{{end}}
+{{template "foot" .}}

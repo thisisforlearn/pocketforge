@@ -1,0 +1,20 @@
+{{template "head" .}}
+{{template "repohead" .}}
+{{template "repotabs" .}}
+<div class="rowbtns" style="justify-content:space-between;margin-bottom:10px">
+<form method="get" action="/{{.Repo.OwnerName}}/{{.Repo.Name}}/commits/{{.Branch}}">
+<select name="branch" class="branchsel" onchange="this.form.submit()" aria-label="Branch">
+{{range .Branches}}<option value="{{.Name}}"{{if eq .Name $.Branch}} selected{{end}}>{{.Name}}</option>{{end}}
+</select></form>
+<span class="muted small">branch: <span class="mono">{{.Branch}}</span></span></div>
+{{if .Commits}}
+<table class="logline">
+{{range .Commits}}<tr><td style="width:88px"><a class="sha" href="/{{$.Repo.OwnerName}}/{{$.Repo.Name}}/commit/{{.Sha}}">{{.Short}}</a></td>
+<td><a class="titlelink" href="/{{$.Repo.OwnerName}}/{{$.Repo.Name}}/commit/{{.Sha}}">{{.Subject}}</a><div class="small faint">{{.Author}} · {{datetime .Date}}</div></td></tr>{{end}}
+</table>
+<div class="rowbtns" style="margin-top:14px">
+{{if gt .Page 1}}<a class="btn small" href="?page={{dec .Page}}">← Newer</a>{{end}}
+<a class="btn small" href="?page={{inc .Page}}">Older →</a>
+</div>
+{{else}}<div class="card empty">No commits on this branch yet.</div>{{end}}
+{{template "foot" .}}
