@@ -10,7 +10,7 @@
   {{end}}
   {{if .CodeResults}}<h2 class="sec">Code results</h2>
   {{range .CodeResults}}{{$repo := .Repo}}{{$br := .Branch}}<div class="card"><a class="titlelink" href="/{{$repo.OwnerName}}/{{$repo.Name}}">{{$repo.OwnerName}}/{{$repo.Name}}</a>
-  <div class="small mono" style="margin-top:6px">{{range .Files}}<div><a href="/{{$repo.OwnerName}}/{{$repo.Name}}/blob/{{$br}}/{{.}}">{{.}}</a></div>{{end}}</div></div>{{end}}
+  <div class="small mono" style="margin-top:6px">{{range .Files}}<div><a href="/{{$repo.OwnerName}}/{{$repo.Name}}/blob/{{pathEscape $br}}/{{pathEscape .}}">{{.}}</a></div>{{end}}</div></div>{{end}}
   {{end}}
 {{end}}
 <h2 class="sec">{{if .Q}}Repositories matching “{{.Q}}”{{else}}Public repositories{{end}}</h2>

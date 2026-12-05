@@ -95,6 +95,10 @@ func run(dir string, args ...string) (string, string, error) {
 	cmd.Stdout = out
 	cmd.Stderr = errb
 	err := cmd.Run()
+	if out.truncated && err == nil {
+		// Never present silently-truncated output as complete data.
+		err = fmt.Errorf("git output exceeds %dMB cap", runStdoutCap>>20)
+	}
 	return out.String(), errb.String(), err
 }
 
@@ -130,6 +134,10 @@ func readLimited(cmd *exec.Cmd, limit int64) (data []byte, truncated bool, err e
 	if waitErr != nil && len(data) == 0 && errb.buf.Len() > 0 {
 		return nil, false, fmt.Errorf("%s", strings.TrimSpace(errb.String()))
 	}
+	if waitErr != nil && len(data) > 0 {
+		// Partial output (timeout/kill): signal via truncated, never as complete.
+		return data, true, nil
+	}
 	return data, false, nil
 }
 
@@ -155,6 +163,7 @@ func InitBare(path string) error {
 func CopyBare(src, dst string) error {
 	_, stderr, err := run("", "clone", "--bare", "--quiet", src, dst)
 	if err != nil {
+		_ = os.RemoveAll(dst) // never orphan a partial bare repo on flash
 		return fmt.Errorf("clone --bare: %s: %w", strings.TrimSpace(stderr), err)
 	}
 	return nil
@@ -186,7 +195,7 @@ func IsEmpty(bare string) bool {
 }
 
 func ResolveRef(bare, ref string) (string, error) {
-	out, stderr, err := run("", "--git-dir", bare, "rev-parse", "--verify", "--quiet", ref+"^{commit}")
+	out, stderr, err := run("", "--git-dir", bare, "rev-parse", "--verify", "--quiet", "--end-of-options", ref+"^{commit}")
 	if err != nil {
 		return "", fmt.Errorf("resolve %s: %s", ref, strings.TrimSpace(stderr))
 	}
@@ -380,8 +389,10 @@ func CommitInfo(bare, sha string) (*Commit, string, error) {
 
 const EmptyTreeHash = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 
-// verifyRev ensures a rev names an existing commit (option-injection guard:
-// a ref like "--output=/path" must never reach git log/diff argv).
+// verifyRev is a CHEAP injection guard (no process spawn): a ref like
+// "--output=/path" must never reach git log/diff argv as the start of the
+// single base..head argument. Existence is checked by git itself (bad revs
+// error out of diff/log) and by handlers that resolve refs before display.
 func verifyRev(bare, ref string) error {
 	if ref == EmptyTreeHash {
 		return nil
@@ -389,8 +400,12 @@ func verifyRev(bare, ref string) error {
 	if strings.HasPrefix(ref, "-") || ref == "" {
 		return fmt.Errorf("invalid ref %q", ref)
 	}
-	_, err := ResolveRef(bare, ref)
-	return err
+	for _, r := range ref {
+		if r <= ' ' || r == 0x7f {
+			return fmt.Errorf("invalid ref %q", ref)
+		}
+	}
+	return nil
 }
 
 // DiffBetween returns unified diff base..head capped at limit bytes.
@@ -469,16 +484,18 @@ func DeleteTag(bare, tag string) error {
 
 type ArchivePipe struct {
 	io.ReadCloser
-	cmd  *exec.Cmd
-	errb *limitedBuffer
+	cmd    *exec.Cmd
+	errb   *limitedBuffer
+	cancel context.CancelFunc
 }
 
 func (a *ArchivePipe) Close() error {
 	err := a.ReadCloser.Close()
 	if a.cmd != nil && a.cmd.Process != nil {
 		done := make(chan struct{})
+		var waitErr error
 		go func() {
-			_ = a.cmd.Wait()
+			waitErr = a.cmd.Wait()
 			close(done)
 		}()
 		select {
@@ -487,6 +504,15 @@ func (a *ArchivePipe) Close() error {
 			_ = a.cmd.Process.Kill()
 			<-done
 		}
+		if waitErr != nil && a.errb != nil && a.errb.buf.Len() > 0 {
+			// Archive failures are logged (the download may already be
+			// partially streamed; headers were pre-verified by the handler).
+			// fmt to avoid an extra log import cycle-free local print:
+			println("git archive failed:", waitErr.Error(), strings.TrimSpace(a.errb.String()))
+		}
+	}
+	if a.cancel != nil {
+		a.cancel()
 	}
 	return err
 }
@@ -494,20 +520,20 @@ func (a *ArchivePipe) Close() error {
 func Archive(bare, ref, format string) (*ArchivePipe, error) {
 	// format: zip | tar.gz
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
-	// cancel is invoked by Close via cmd watcher goroutine leaking ctx until process exit; acceptable bound.
-	_ = cancel
 	cmd := exec.CommandContext(ctx, "git", "--git-dir", bare, "archive", "--format="+format, ref)
 	cmd.Env = gitEnv()
 	errb := &limitedBuffer{max: runStderrCap}
 	cmd.Stderr = errb
 	rc, err := cmd.StdoutPipe()
 	if err != nil {
+		cancel()
 		return nil, err
 	}
 	if err := cmd.Start(); err != nil {
+		cancel()
 		return nil, err
 	}
-	return &ArchivePipe{ReadCloser: rc, cmd: cmd, errb: errb}, nil
+	return &ArchivePipe{ReadCloser: rc, cmd: cmd, errb: errb, cancel: cancel}, nil
 }
 
 // CreateInitialCommit seeds a bare repo with README.md on main via a temp work repo.
@@ -523,17 +549,25 @@ func CreateInitialCommit(bare, title, description, authorName, authorEmail strin
 		"GIT_COMMITTER_NAME="+authorName, "GIT_COMMITTER_EMAIL="+authorEmail,
 	)
 	mk := func(args ...string) error {
-		cmd := exec.Command("git", args...)
+		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, "git", args...)
 		cmd.Dir = work
 		cmd.Env = env
-		var errb bytes.Buffer
-		cmd.Stderr = &errb
+		errb := &limitedBuffer{max: runStderrCap}
+		cmd.Stderr = errb
 		if err := cmd.Run(); err != nil {
 			return fmt.Errorf("git %v: %s", args, errb.String())
 		}
 		return nil
 	}
-	if err := exec.Command("git", "init", "-b", "main", work).Run(); err != nil {
+	if err := func() error {
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		c := exec.CommandContext(ctx, "git", "init", "-b", "main", work)
+		c.Env = env
+		return c.Run()
+	}(); err != nil {
 		// old git fallback
 		if err := os.MkdirAll(work, 0o755); err != nil {
 			return err
@@ -594,6 +628,27 @@ func CleanupPRRef(targetBare string) {
 	_, _, _ = run("", "--git-dir", targetBare, "update-ref", "-d", "refs/pf/head")
 }
 
+// EnsurePRRefNamed fetches into an explicit ref (e.g. refs/pf/preview-u<id>).
+func EnsurePRRefNamed(targetBare, sourceBare, sourceBranch string, sameRepo bool, ref string) (string, error) {
+	if sameRepo {
+		if _, err := HeadSha(targetBare, sourceBranch); err != nil {
+			return "", err
+		}
+		return "refs/heads/" + sourceBranch, nil
+	}
+	_, stderr, err := run("", "--git-dir", targetBare, "fetch", "--quiet", "--force", sourceBare, sourceBranch+":"+ref)
+	if err != nil {
+		return "", fmt.Errorf("fetch source: %s", strings.TrimSpace(stderr))
+	}
+	return ref, nil
+}
+
+func CleanupPRRefNamed(targetBare, ref string) {
+	if strings.HasPrefix(ref, "refs/pf/") {
+		_, _, _ = run("", "--git-dir", targetBare, "update-ref", "-d", ref)
+	}
+}
+
 func CleanupPRRefN(targetBare string, prNumber int64) {
 	if prNumber > 0 {
 		_, _, _ = run("", "--git-dir", targetBare, "update-ref", "-d", fmt.Sprintf("refs/pf/pr-%d", prNumber))
@@ -605,7 +660,7 @@ func CleanupPRRefN(targetBare string, prNumber int64) {
 // MergePR merges sourceBranch (or FETCH_HEAD refspec) into targetBranch in targetBare
 // by doing a local temp clone, merge --no-ff, push back. Returns merge commit sha.
 // sourceRef is the ref in targetBare to merge from (branch or refs/pf/head).
-func MergePR(targetBare, sourceRef, targetBranch, title, authorName, authorEmail string) (string, error) {
+func MergePR(targetBare, sourceRef, targetBranch, title, authorName, authorEmail string, pinnedSHA string) (string, error) {
 	tmp, err := os.MkdirTemp(tmpNear(targetBare), "pf-merge-*")
 	if err != nil {
 		return "", err
@@ -616,13 +671,16 @@ func MergePR(targetBare, sourceRef, targetBranch, title, authorName, authorEmail
 		"GIT_AUTHOR_NAME="+authorName, "GIT_AUTHOR_EMAIL="+authorEmail,
 		"GIT_COMMITTER_NAME="+authorName, "GIT_COMMITTER_EMAIL="+authorEmail,
 	)
+	mergeCtx, mergeCancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer mergeCancel()
 	runW := func(args ...string) (string, error) {
-		cmd := exec.Command("git", args...)
+		cmd := exec.CommandContext(mergeCtx, "git", args...)
 		cmd.Dir = work
 		cmd.Env = env
-		var outb, errb bytes.Buffer
-		cmd.Stdout = &outb
-		cmd.Stderr = &errb
+		outb := &limitedBuffer{max: runStdoutCap}
+		errb := &limitedBuffer{max: runStderrCap}
+		cmd.Stdout = outb
+		cmd.Stderr = errb
 		if err := cmd.Run(); err != nil {
 			return errb.String(), fmt.Errorf("git %s: %s", strings.Join(args, " "), strings.TrimSpace(errb.String()))
 		}
@@ -630,10 +688,10 @@ func MergePR(targetBare, sourceRef, targetBranch, title, authorName, authorEmail
 	}
 	// clone target bare locally
 	{
-		cmd := exec.Command("git", "clone", "--quiet", targetBare, work)
+		cmd := exec.CommandContext(mergeCtx, "git", "clone", "--quiet", targetBare, work)
 		cmd.Env = env
-		var errb bytes.Buffer
-		cmd.Stderr = &errb
+		errb := &limitedBuffer{max: runStderrCap}
+		cmd.Stderr = errb
 		if err := cmd.Run(); err != nil {
 			return "", fmt.Errorf("clone: %s", errb.String())
 		}
@@ -655,6 +713,11 @@ func MergePR(targetBare, sourceRef, targetBranch, title, authorName, authorEmail
 		if _, err := runW("fetch", "--quiet", "origin", sourceRef+":"+sourceRef); err != nil {
 			return "", err
 		}
+	}
+	if pinnedSHA != "" {
+		// Bind the merge to the exact reviewed commit, not whatever the
+		// branch points to by the time the clone finishes.
+		mergeArg = pinnedSHA
 	}
 	if _, err := runW("merge", "--no-ff", "--no-edit", "-m", title, mergeArg); err != nil {
 		_, _ = runW("merge", "--abort")

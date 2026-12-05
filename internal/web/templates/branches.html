@@ -7,8 +7,8 @@
 {{range .Branches}}<tr><td><span class="mono">{{.Name}}</span> {{if .IsDefault}}<span class="badge pub">default</span>{{end}}</td>
 <td class="mono small faint">{{sha7 .Sha}}</td>
 <td style="text-align:right">
-<a class="btn small" href="/{{$.Repo.OwnerName}}/{{$.Repo.Name}}/src/{{.Name}}">Browse</a>
-{{if not .IsDefault}}<a class="btn small" href="/{{$.Repo.OwnerName}}/{{$.Repo.Name}}/compare/{{$.Repo.DefaultBranch}}...{{.Name}}">Compare</a>{{end}}
+<a class="btn small" href="/{{$.Repo.OwnerName}}/{{$.Repo.Name}}/src/{{pathEscape .Name}}">Browse</a>
+{{if not .IsDefault}}<a class="btn small" href="/{{$.Repo.OwnerName}}/{{$.Repo.Name}}/compare/{{pathEscape $.Repo.DefaultBranch}}...{{pathEscape .Name}}">Compare</a>{{end}}
 {{if and $.CanWrite (not .IsDefault)}}<form class="inlineform" method="post" action="/{{$.Repo.OwnerName}}/{{$.Repo.Name}}/branches" onsubmit="return confirm('Delete branch {{.Name}}?')"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="branch" value="{{.Name}}"><button class="btn small danger" type="submit">Delete</button></form>{{end}}
 </td></tr>{{end}}
 </table></div>

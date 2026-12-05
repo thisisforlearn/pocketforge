@@ -245,11 +245,23 @@ func TestEndToEndGitFlow(t *testing.T) {
 		t.Fatalf("PR not stored: %v", err)
 	}
 
-	// admin merges PR
+	// admin merges PR (must submit the reviewed head_sha pin, like the real form)
 	csrf = getCSRF(t, admin, base+"/vaibhav/demo/pulls/1")
-	resp, body = postForm(t, admin, base+"/vaibhav/demo/pulls/1", url.Values{
-		"csrf": {csrf}, "action": {"merge"},
-	})
+	{
+		pullPageResp, err := admin.Get(base + "/vaibhav/demo/pulls/1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		pageBody, _ := io.ReadAll(pullPageResp.Body)
+		pullPageResp.Body.Close()
+		m := regexp.MustCompile(`name="head_sha" value="([a-f0-9]{40})"`).FindSubmatch(pageBody)
+		if m == nil {
+			t.Fatalf("head_sha pin not found on PR page: %.600s", pageBody)
+		}
+		resp, body = postForm(t, admin, base+"/vaibhav/demo/pulls/1", url.Values{
+			"csrf": {csrf}, "action": {"merge"}, "head_sha": {string(m[1])},
+		})
+	}
 	if resp.StatusCode != 303 {
 		t.Fatalf("merge status=%d body=%.600s", resp.StatusCode, body)
 	}

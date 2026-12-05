@@ -67,7 +67,9 @@ func lookupIPs(host string) ([]net.IP, error) {
 	if ip := net.ParseIP(host); ip != nil {
 		return []net.IP{ip}, nil
 	}
-	return net.LookupIP(host)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return net.DefaultResolver.LookupIP(ctx, "ip", host)
 }
 
 var webhookSem = make(chan struct{}, 4)
@@ -75,12 +77,47 @@ var webhookSem = make(chan struct{}, 4)
 // ssrfGuardedClient blocks webhook delivery to loopback/private/link-local
 // addresses (a repo-admin collaborator must not aim the phone-host at
 // 169.254.169.254 or LAN services) and re-validates every redirect hop.
+func webhookDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	ips, err := net.DefaultResolver.LookupIP(ctx, "ip", host)
+	if err != nil {
+		// IP literal fast path
+		if ip := net.ParseIP(host); ip != nil {
+			ips = []net.IP{ip}
+		} else {
+			return nil, err
+		}
+	}
+	if len(ips) == 0 {
+		return nil, fmt.Errorf("no addresses for %s", host)
+	}
+	dialer := net.Dialer{Timeout: 5 * time.Second}
+	var lastErr error
+	for _, ip := range ips {
+		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+			return nil, fmt.Errorf("webhook target %s is not a public address", host)
+		}
+		conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
+	}
+	return nil, lastErr
+}
+
 var webhookClient = &http.Client{
 	Timeout: 5 * time.Second,
 	Transport: &http.Transport{
 		MaxIdleConns:        4,
 		MaxIdleConnsPerHost: 2,
 		IdleConnTimeout:     30 * time.Second,
+		DialContext:         webhookDialContext,
 	},
 	CheckRedirect: func(req *http.Request, via []*http.Request) error {
 		if len(via) >= 3 {
@@ -112,7 +149,13 @@ func validateWebhookURL(raw string) error {
 }
 
 func (s *Server) deliverWebhook(url, secret, event string, body []byte) {
-	webhookSem <- struct{}{}
+	// Non-blocking: drop (don't queue unbounded goroutines) when saturated.
+	select {
+	case webhookSem <- struct{}{}:
+	default:
+		log.Printf("webhook delivery dropped (saturated)")
+		return
+	}
 	defer func() { <-webhookSem }()
 	if err := validateWebhookURL(url); err != nil {
 		log.Printf("webhook blocked: %v", err)
@@ -192,6 +235,18 @@ func (s *Server) handleGitHTTP(w http.ResponseWriter, r *http.Request, urlPath s
 	repoName := strings.TrimSuffix(repoPart, ".git")
 	svc := strings.Join(parts[2:], "/")
 
+	// Uniform throttle BEFORE repo lookup (no existence oracle via 429-vs-404).
+	if r.Header.Get("Authorization") != "" {
+		guessed := ""
+		if un, _, ok := r.BasicAuth(); ok {
+			guessed = un
+		}
+		if s.rateLimited(authKey(r, guessed)) {
+			http.Error(w, "too many authentication attempts", 429)
+			return
+		}
+	}
+
 	repo, err := s.store.RepoByOwnerName(owner, repoName)
 	if err != nil {
 		http.Error(w, "repository not found", 404)
@@ -203,21 +258,21 @@ func (s *Server) handleGitHTTP(w http.ResponseWriter, r *http.Request, urlPath s
 		return
 	}
 	isReceive := svc == "git-receive-pack"
-	user, scope, authOK := s.gitAuth(r)
+	// Throttle BEFORE paying for authentication: each guess costs a
+	// 600k-iteration PBKDF2 on this phone, so the check must come first.
 	hasAuthHeader := r.Header.Get("Authorization") != ""
-	// Throttle failed Basic/token guesses per IP+account (each PBKDF2 guess
-	// is phone CPU). Only when credentials were actually presented.
+	guessedUser := ""
+	if un, _, ok := r.BasicAuth(); ok {
+		guessedUser = un
+	}
+	throttleKey := authKey(r, guessedUser)
+	if hasAuthHeader && s.rateLimited(throttleKey) {
+		http.Error(w, "too many authentication attempts", 429)
+		return
+	}
+	user, scope, authOK := s.gitAuth(r)
 	if hasAuthHeader && user == nil {
-		guessed := ""
-		if un, _, ok := r.BasicAuth(); ok {
-			guessed = un
-		}
-		key := authKey(r, guessed)
-		s.noteLoginTry(key)
-		if s.rateLimited(key) {
-			http.Error(w, "too many authentication attempts", 429)
-			return
-		}
+		s.noteLoginTry(throttleKey)
 	}
 
 	if isReceive {
@@ -261,7 +316,8 @@ func (s *Server) handleGitHTTP(w http.ResponseWriter, r *http.Request, urlPath s
 	_ = authOK
 
 	// Global git-job semaphore: protects the phone from fork/CPU bombs.
-	if !s.gitAcquire() {
+	// Brief queue (15s) instead of instant 503 so a finishing job frees up.
+	if !s.gitAcquireWait(r) {
 		w.Header().Set("Retry-After", "5")
 		http.Error(w, "server busy, retry shortly", 503)
 		return
@@ -295,10 +351,10 @@ func (s *Server) handleGitHTTP(w http.ResponseWriter, r *http.Request, urlPath s
 		cmd.Env = gitExecEnv(r)
 		cmd.Stdin = r.Body
 		cmd.Stdout = w
-		var errb bytes.Buffer
-		cmd.Stderr = &errb
+		errb := &cappedBuffer{max: 256 << 10}
+		cmd.Stderr = errb
 		if err := cmd.Run(); err != nil {
-			log.Printf("git %s advertise %s/%s failed: %v %s", cmdName, owner, repoName, err, strings.TrimSpace(errb.String()))
+			log.Printf("git %s advertise %s/%s failed: %v %s", cmdName, owner, repoName, err, truncTail(errb.String(), 2048))
 		}
 	case svc == "git-upload-pack":
 		if r.Method != http.MethodPost {
@@ -312,10 +368,10 @@ func (s *Server) handleGitHTTP(w http.ResponseWriter, r *http.Request, urlPath s
 		cmd.Env = gitExecEnv(r)
 		cmd.Stdin = r.Body
 		cmd.Stdout = w
-		var errb bytes.Buffer
-		cmd.Stderr = &errb
+		errb := &cappedBuffer{max: 256 << 10}
+		cmd.Stderr = errb
 		if err := cmd.Run(); err != nil {
-			log.Printf("git upload-pack %s/%s failed: %v %s", owner, repoName, err, strings.TrimSpace(errb.String()))
+			log.Printf("git upload-pack %s/%s failed: %v %s", owner, repoName, err, truncTail(errb.String(), 2048))
 		}
 	case svc == "git-receive-pack":
 		if r.Method != http.MethodPost {
@@ -336,6 +392,27 @@ func gitExecEnv(r *http.Request) []string {
 	}
 	return env
 }
+
+// cappedBuffer retains at most max bytes (draining the rest) so a chatty
+// git child can never balloon server memory via stderr capture.
+type cappedBuffer struct {
+	buf []byte
+	max int
+}
+
+func (b *cappedBuffer) Write(p []byte) (int, error) {
+	if len(b.buf) < b.max {
+		room := b.max - len(b.buf)
+		if len(p) > room {
+			b.buf = append(b.buf, p[:room]...)
+		} else {
+			b.buf = append(b.buf, p...)
+		}
+	}
+	return len(p), nil
+}
+func (b *cappedBuffer) String() string { return string(b.buf) }
+func (b *cappedBuffer) Len() int       { return len(b.buf) }
 
 type countingReader struct {
 	r     io.Reader
@@ -361,18 +438,34 @@ func (s *Server) handleReceivePack(w http.ResponseWriter, r *http.Request, repo 
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Minute)
 	defer cancel()
 
-	// Small pushes (default <8MiB, Content-Length known) stream straight
-	// into git: no disk spool, no 2x flash writes for the common case.
+	// Small pushes (default <8MiB) stream straight into git: no disk spool,
+	// no 2x flash writes for the common case. Unknown-length (chunked)
+	// bodies are probed in RAM up to the direct threshold first.
 	directMax := s.cfg.DirectPushMaxBytes
+	var spoolSrc io.Reader = r.Body
+	isDirect := false
+	var directReader io.Reader
 	if r.ContentLength >= 0 && r.ContentLength < directMax {
-		cr := &countingReader{r: r.Body, limit: s.cfg.MaxPushBytes}
+		isDirect = true
+		directReader = r.Body
+	} else if r.ContentLength < 0 {
+		probe, _ := io.ReadAll(io.LimitReader(r.Body, directMax+1))
+		if int64(len(probe)) <= directMax {
+			isDirect = true
+			directReader = bytes.NewReader(probe)
+		} else {
+			spoolSrc = io.MultiReader(bytes.NewReader(probe), r.Body)
+		}
+	}
+	if isDirect {
+		cr := &countingReader{r: directReader, limit: s.cfg.MaxPushBytes}
 		w.Header().Set("Content-Type", "application/x-git-receive-pack-result")
 		cmd := exec.CommandContext(ctx, "git", "receive-pack", "--stateless-rpc", bare)
 		cmd.Env = gitExecEnv(r)
 		cmd.Stdin = cr
 		cmd.Stdout = w
-		var errb bytes.Buffer
-		cmd.Stderr = &errb
+		errb := &cappedBuffer{max: 256 << 10}
+		cmd.Stderr = errb
 		if runErr := cmd.Run(); runErr != nil {
 			log.Printf("receive-pack %s/%s (direct) failed: %v %s", repo.OwnerName, repo.Name, runErr, truncTail(errb.String(), 2048))
 			return
@@ -386,9 +479,15 @@ func (s *Server) handleReceivePack(w http.ResponseWriter, r *http.Request, repo 
 	// If >90MB it is "split into n parts under 40MB each" (chunked=true);
 	// git still receives one logical pack via concatenated parts — the git
 	// wire protocol cannot split one pack across multiple pushes.
+	// Watchdog: closing the body unblocks a trickling spool read when the
+	// 15-minute context expires (SpoolReader itself has no context param).
+	go func() {
+		<-ctx.Done()
+		_ = r.Body.Close()
+	}()
 	spoolDirParent := s.cfg.DataDir
 	_ = os.MkdirAll(spoolDirParent, 0o755)
-	spool, err := chunkstore.SpoolReader(r.Body, chunkstore.Options{
+	spool, err := chunkstore.SpoolReader(spoolSrc, chunkstore.Options{
 		ThresholdBytes: s.cfg.PushChunkBytes,
 		PartSize:       s.cfg.PartBytes,
 		MaxBytes:       s.cfg.MaxPushBytes,
@@ -424,8 +523,8 @@ func (s *Server) handleReceivePack(w http.ResponseWriter, r *http.Request, repo 
 	cmd.Env = gitExecEnv(r)
 	cmd.Stdin = reader
 	cmd.Stdout = w
-	var errb bytes.Buffer
-	cmd.Stderr = &errb
+	errb := &cappedBuffer{max: 256 << 10}
+	cmd.Stderr = errb
 	runErr := cmd.Run()
 	if errb.Len() > 0 {
 		log.Printf("receive-pack %s/%s stderr: %s", repo.OwnerName, repo.Name, truncTail(errb.String(), 2048))
@@ -481,8 +580,8 @@ func (s *Server) routeAPI(w http.ResponseWriter, r *http.Request, path string) {
 	trimmed := strings.Trim(path, "/")
 	parts := strings.Split(trimmed, "/") // api, ...
 	if len(parts) == 2 && parts[1] == "health" {
-		users, repos := s.store.RepoStats()
-		writeJSON(w, 200, map[string]any{"status": "ok", "site": s.cfg.SiteName, "version": s.cfg.Version, "users": users, "repos": repos})
+		// No unauthenticated counts/version fingerprint beyond status+site.
+		writeJSON(w, 200, map[string]any{"status": "ok", "site": s.cfg.SiteName})
 		return
 	}
 	if len(parts) == 2 && parts[1] == "repos" {
@@ -522,7 +621,7 @@ func (s *Server) routeAPI(w http.ResponseWriter, r *http.Request, path string) {
 				Visibility  string `json:"visibility"`
 				Initialize  bool   `json:"initialize"`
 			}
-			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || !validRepoName(body.Name) {
+			if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&body); err != nil || !validRepoName(body.Name) {
 				writeJSON(w, 400, map[string]any{"error": "invalid name"})
 				return
 			}

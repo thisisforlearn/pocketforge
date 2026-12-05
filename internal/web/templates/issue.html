@@ -17,7 +17,7 @@
 </div>
 {{if .User}}<div class="card"><form method="post">
 <input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="action" value="comment">
-<div class="field"><label>Comment</label><textarea name="body" required placeholder="Write a comment (Markdown supported)"></textarea></div>
+<div class="field"><label for="cm-body">Comment</label><textarea id="cm-body" name="body" required placeholder="Write a comment (Markdown supported)"></textarea></div>
 <button class="btn primary" type="submit">Comment</button></form></div>
 {{else}}<p class="muted small">Sign in to comment.</p>{{end}}
 {{template "foot" .}}

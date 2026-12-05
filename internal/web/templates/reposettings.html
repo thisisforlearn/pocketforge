@@ -5,8 +5,8 @@
 
 <div class="card"><h2 class="sec" style="margin-top:0">General</h2>
 <form method="post"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="action" value="general">
-<div class="field"><label>Description</label><input type="text" name="description" value="{{.Repo.Description}}"></div>
-<div class="field"><label>Visibility</label><select name="visibility">
+<div class="field"><label for="rs-desc">Description</label><input id="rs-desc" type="text" name="description" value="{{.Repo.Description}}"></div>
+<div class="field"><label for="rs-vis">Visibility</label><select id="rs-vis" name="visibility">
 <option value="public"{{if eq .Repo.Visibility "public"}} selected{{end}}>Public</option>
 <option value="private"{{if eq .Repo.Visibility "private"}} selected{{end}}>Private</option></select></div>
 <div class="field"><label for="defbranch">Default branch</label>
@@ -18,7 +18,7 @@
 <td style="text-align:right"><form class="inlineform" method="post"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="action" value="collab_remove"><input type="hidden" name="user_id" value="{{$c.ID}}"><button class="btn small danger" type="submit">Remove</button></form></td></tr>{{end}}</table>{{else}}<p class="muted small">No collaborators yet.</p>{{end}}
 <hr class="sep">
 <form method="post" class="rowbtns"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="action" value="collab_add">
-<input type="text" name="username" required placeholder="username" style="flex:1;min-width:140px" autocapitalize="none">
+<label for="rs-collab" class="small muted">Collaborator username</label><input id="rs-collab" type="text" name="username" required placeholder="username" style="flex:1;min-width:140px" autocapitalize="none">
 <select name="permission" style="width:auto"><option value="read">read</option><option value="write">write (push)</option><option value="admin">admin</option></select>
 <button class="btn" type="submit">Add</button></form></div>
 

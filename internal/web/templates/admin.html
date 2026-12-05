@@ -10,7 +10,7 @@
 <table class="simple"><tr><th>User</th><th>Repo creation</th><th>Admin</th><th></th></tr>
 {{range .Users}}<tr><td>@{{.Username}}<div class="small faint">{{.Email}}</div></td>
 <td>{{if .CanCreateRepo}}✅{{else}}—{{end}} <form class="inlineform" method="post"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="action" value="toggle_create"><input type="hidden" name="user_id" value="{{.ID}}"><button class="btn small" type="submit">{{if .CanCreateRepo}}Revoke{{else}}Authorize{{end}}</button></form></td>
-<td>{{if .IsAdmin}}admin{{else}}—{{end}} <form class="inlineform" method="post"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="action" value="toggle_admin"><input type="hidden" name="user_id" value="{{.ID}}"><button class="btn small" type="submit">{{if .IsAdmin}}Demote{{else}}Promote{{end}}</button></form></td>
+<td>{{if .IsAdmin}}admin{{else}}—{{end}} <form class="inlineform" method="post"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="action" value="toggle_admin"><input type="hidden" name="user_id" value="{{.ID}}"><input type="password" name="admin_password" required placeholder="your password" autocomplete="current-password" aria-label="Your admin password" style="width:130px;display:inline-block;min-height:36px"><button class="btn small" type="submit">{{if .IsAdmin}}Demote{{else}}Promote{{end}}</button></form></td>
 <td class="small faint">{{date .CreatedAt}}</td></tr>{{end}}
 </table>
 <p class="hint">Authorizing = “this person may create original repositories”. Everyone may fork public projects regardless.</p>
@@ -22,5 +22,6 @@
 <div class="field"><label>Email</label><input type="email" name="email"></div>
 <div class="field"><label>Temporary password</label><input type="password" name="password" required minlength="8" autocomplete="new-password"></div>
 <div class="field"><label><input type="checkbox" name="can_create" value="1" style="width:auto;min-height:auto"> Authorize repo creation</label></div>
+<div class="field"><label>Your admin password (required)</label><input type="password" name="admin_password" required autocomplete="current-password"></div>
 <button class="btn primary" type="submit">Create user</button></form></div>
 {{template "foot" .}}

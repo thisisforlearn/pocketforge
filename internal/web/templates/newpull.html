@@ -6,15 +6,15 @@
 <form method="post" action="/{{.Repo.OwnerName}}/{{.Repo.Name}}/pulls/new">
 <input type="hidden" name="csrf" value="{{.CSRF}}">
 <div class="grid2">
-<div class="field"><label>Base branch (into)</label>
-<select name="base_branch">{{range .TargetBranches}}<option value="{{.Name}}"{{if eq .Name $.BaseBranch}} selected{{end}}>{{.Name}}</option>{{end}}</select></div>
-<div class="field"><label>Head repository</label>
-<select name="head_repo_id">
+<div class="field"><label for="pr-base">Base branch (into)</label>
+<select id="pr-base" name="base_branch">{{range .TargetBranches}}<option value="{{.Name}}"{{if eq .Name $.BaseBranch}} selected{{end}}>{{.Name}}</option>{{end}}</select></div>
+<div class="field"><label for="pr-headrepo">Head repository</label>
+<select id="pr-headrepo" name="head_repo_id">
 {{range .Candidates}}<option value="{{.ID}}"{{if eq .ID $.HeadRepo.ID}} selected{{end}}>{{.OwnerName}}/{{.Name}}</option>{{end}}
 </select></div>
 </div>
-<div class="field"><label>Head branch (from)</label>
-<select name="head_branch">{{range .HeadBranches}}<option value="{{.Name}}"{{if eq .Name $.HeadBranch}} selected{{end}}>{{.Name}}</option>{{end}}</select></div>
+<div class="field"><label for="pr-headbranch">Head branch (from)</label>
+<select id="pr-headbranch" name="head_branch">{{range .HeadBranches}}<option value="{{.Name}}"{{if eq .Name $.HeadBranch}} selected{{end}}>{{.Name}}</option>{{end}}</select></div>
 <div class="rowbtns" style="margin-bottom:14px">
 <button class="btn" type="submit" name="action" value="preview" formnovalidate>Preview diff / load branches</button>
 <span class="hint">Pick base + head repo/branch, preview, then title + open.</span>

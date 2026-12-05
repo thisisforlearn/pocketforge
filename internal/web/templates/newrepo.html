@@ -10,17 +10,17 @@
 <form method="post" action="/new">
 {{end}}
   <input type="hidden" name="csrf" value="{{.CSRF}}">
-  {{if .Orgs}}<div class="field"><label>Owner</label>
+  {{if .Orgs}}<div class="field"><label for="owner_kind">Owner</label>
     <select name="owner_kind" id="owner_kind">
       <option value="user">Personal</option>
       <option value="org">Organization (choose below)</option>
     </select></div>
-  <div class="field"><label>Organization</label>
-    <select name="owner_id">{{range .Orgs}}<option value="{{.ID}}">{{.Name}}</option>{{end}}</select>
+  <div class="field"><label for="owner_id">Organization</label>
+    <select id="owner_id" name="owner_id">{{range .Orgs}}<option value="{{.ID}}">{{.Name}}</option>{{end}}</select>
     <div class="hint">Used only when Owner = Organization.</div>
   </div>{{end}}
-  <div class="field"><label for="n">Repository name *</label><input id="n" type="text" name="name" required value="{{if .IsFork}}{{.Source.Name}}{{end}}" autocapitalize="none" placeholder="my-project"></div>
-  <div class="field"><label for="d">Description</label><input id="d" type="text" name="description" value="{{if .IsFork}}{{.Source.Description}}{{end}}"></div>
+  <div class="field"><label for="n">Repository name *</label><input id="n" type="text" name="name" required value="{{.NameInput}}" autocapitalize="none" placeholder="my-project"></div>
+  <div class="field"><label for="d">Description</label><input id="d" type="text" name="description" value="{{.DescInput}}"></div>
   <div class="field"><label>Visibility</label>
     <select name="visibility">
       <option value="public"{{if .IsFork}}{{if eq .Source.Visibility "public"}} selected{{end}}{{end}}>Public — anyone can clone</option>

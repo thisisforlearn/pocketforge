@@ -95,15 +95,15 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 			s.render(w, r, "auth.html", map[string]any{"Title": "Sign up", "Mode": "register", "Err": "Registration is closed."})
 			return
 		}
-		if s.rateLimited(clientIP(r)) {
-			s.render(w, r, "auth.html", map[string]any{"Title": "Sign up", "Mode": "register", "Err": "Too many attempts."})
-			return
-		}
 		s.form(w, r)
 		if !s.checkCSRF(w, r) {
 			return
 		}
 		username := strings.ToLower(strings.TrimSpace(r.FormValue("username")))
+		if s.rateLimited(authKey(r, username)) {
+			s.render(w, r, "auth.html", map[string]any{"Title": "Sign up", "Mode": "register", "Err": "Too many attempts. Wait a few minutes."})
+			return
+		}
 		email := strings.TrimSpace(r.FormValue("email"))
 		password := r.FormValue("password")
 		if !validUsername(username) {
@@ -120,7 +120,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			s.noteLoginTry(authKey(r, username))
 			if err == store.ErrExists {
-				s.render(w, r, "auth.html", map[string]any{"Title": "Sign up", "Mode": "register", "Err": "That username is taken."})
+				s.render(w, r, "auth.html", map[string]any{"Title": "Sign up", "Mode": "register", "Err": "Could not create that account. The username may already be in use."})
 				return
 			}
 			http.Error(w, "register failed", 500)
@@ -160,7 +160,12 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		case "password":
 			cur := r.FormValue("current")
 			newp := r.FormValue("password")
+			if s.rateLimited(authKey(r, u.Username)) {
+				redirect(w, r, "/settings?err=Too+many+attempts.+Wait+a+few+minutes.")
+				return
+			}
 			if _, err := s.store.Authenticate(u.Username, cur); err != nil {
+				s.noteLoginTry(authKey(r, u.Username))
 				redirect(w, r, "/settings?err=Current+password+incorrect")
 				return
 			}
@@ -183,6 +188,11 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 			redirect(w, r, "/settings?msg=Password+changed.+Other+sessions+and+tokens+revoked.")
 		case "token":
 			// Minting a token requires re-authentication (hijacked session alone is not enough).
+			if s.rateLimited(authKey(r, u.Username)) {
+				tokens, _ := s.store.ListTokens(u.ID)
+				s.render(w, r, "settings.html", map[string]any{"Title": "Settings", "Profile": u, "Tokens": tokens, "Err": "Too many attempts. Wait a few minutes."})
+				return
+			}
 			if _, err := s.store.Authenticate(u.Username, r.FormValue("current_password")); err != nil {
 				s.noteLoginTry(authKey(r, u.Username))
 				tokens, _ := s.store.ListTokens(u.ID)
@@ -227,7 +237,21 @@ func (s *Server) handleAdmin(w http.ResponseWriter, r *http.Request) {
 		if !s.checkCSRF(w, r) {
 			return
 		}
-		switch r.FormValue("action") {
+		act := r.FormValue("action")
+		// Step-up re-authentication for privilege-granting actions: a stolen
+		// admin session alone must not mint a persistent second admin.
+		if act == "toggle_admin" || act == "create_user" {
+			if s.rateLimited(authKey(r, u.Username)) {
+				redirect(w, r, "/admin?err=Too+many+attempts.+Wait+a+few+minutes.")
+				return
+			}
+			if _, err := s.store.Authenticate(u.Username, r.FormValue("admin_password")); err != nil {
+				s.noteLoginTry(authKey(r, u.Username))
+				redirect(w, r, "/admin?err=Current+admin+password+required+for+this+action")
+				return
+			}
+		}
+		switch act {
 		case "toggle_create":
 			var id int64
 			fmt.Sscanf(r.FormValue("user_id"), "%d", &id)
@@ -348,6 +372,9 @@ func (s *Server) handleProfile(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		members, roles, _ := s.store.ListOrgMembers(org.ID)
+		if cur == nil {
+			members, roles = nil, nil // roster hidden from anonymous callers
+		}
 		isAdmin := false
 		if cur != nil && (cur.IsAdmin || s.store.OrgRole(org.ID, cur.ID) == "admin") {
 			isAdmin = true

@@ -1,7 +1,7 @@
 package web
 
 import (
-	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"log"
@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"time"
 
 	"pocketforge/internal/gitops"
 	"pocketforge/internal/store"
@@ -16,10 +17,13 @@ import (
 
 func execGit(bare string, args ...string) (string, string, error) {
 	full := append([]string{"--git-dir", bare}, args...)
-	cmd := exec.Command("git", full...)
-	var out, errb bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = &errb
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", full...)
+	out := &cappedBuffer{max: 1 << 20}
+	errb := &cappedBuffer{max: 256 << 10}
+	cmd.Stdout = out
+	cmd.Stderr = errb
 	err := cmd.Run()
 	return out.String(), errb.String(), err
 }
@@ -57,6 +61,11 @@ func (s *Server) searchCode(r *http.Request, q string) []codeHit {
 	if q == "" {
 		return nil
 	}
+	// Browser git work shares the phone-protection semaphore.
+	if !s.gitAcquire() {
+		return nil
+	}
+	defer s.gitRelease()
 	repos, _ := s.store.ListPublicRepos(20)
 	var hits []codeHit
 	u := s.currentUser(r)
@@ -72,9 +81,10 @@ func (s *Server) searchCode(r *http.Request, q string) []codeHit {
 			continue
 		}
 		branch := gitops.DefaultBranch(bare)
-		// git grep -l -i -e q branch -- ; cap output
-		cmd := exec.Command("git", "--git-dir", bare, "grep", "-l", "-i", "-e", q, branch, "--")
+		ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+		cmd := exec.CommandContext(ctx, "git", "--git-dir", bare, "grep", "-l", "-i", "-e", q, branch, "--")
 		out, err := cmd.Output()
+		cancel()
 		if err != nil && len(out) == 0 {
 			continue
 		}
@@ -138,7 +148,10 @@ func (s *Server) handleIssues(w http.ResponseWriter, r *http.Request, owner, nam
 		if state == "" {
 			state = "open"
 		}
-		issues, _ := s.store.ListIssues(repo.ID, state)
+		issues, ierr := s.store.ListIssues(repo.ID, state)
+		if ierr != nil {
+			log.Printf("list issues failed: %v", ierr)
+		}
 		openCount, closedCount := s.store.IssueCounts(repo.ID)
 		data := s.repoViewData(repo, u)
 		data["Tab"] = "issues"
@@ -147,6 +160,9 @@ func (s *Server) handleIssues(w http.ResponseWriter, r *http.Request, owner, nam
 		data["StateFilter"] = state
 		data["OpenCount"] = openCount
 		data["ClosedCount"] = closedCount
+		if ierr != nil {
+			data["Err"] = "Could not load issues (see server log)."
+		}
 		s.render(w, r, "issues.html", data)
 		return
 	}
@@ -248,7 +264,10 @@ func (s *Server) handlePulls(w http.ResponseWriter, r *http.Request, owner, name
 		if state == "" {
 			state = "open"
 		}
-		pulls, _ := s.store.ListPulls(repo.ID, state)
+		pulls, perr := s.store.ListPulls(repo.ID, state)
+		if perr != nil {
+			log.Printf("list pulls failed: %v", perr)
+		}
 		// fill SourceOwner for same-repo
 		for _, p := range pulls {
 			if p.SourceRepoID == repo.ID {
@@ -261,6 +280,9 @@ func (s *Server) handlePulls(w http.ResponseWriter, r *http.Request, owner, name
 		data["Title"] = "Pull requests · " + repo.OwnerName + "/" + repo.Name
 		data["Pulls"] = pulls
 		data["StateFilter"] = state
+		if perr != nil {
+			data["Err"] = "Could not load pull requests (see server log)."
+		}
 		s.render(w, r, "pulls.html", data)
 		return
 	}
@@ -342,6 +364,8 @@ func (s *Server) handlePulls(w http.ResponseWriter, r *http.Request, owner, name
 	} else if headRef != "" {
 		if stat, err := gitops.DiffStat(bare, pull.TargetBranch, headRef); err == nil {
 			data["DiffStat"] = stat
+		} else if _, terr := gitops.ResolveRef(bare, pull.TargetBranch); terr != nil {
+			data["TargetMissing"] = true
 		}
 		if diff, trunc, err := gitops.DiffBetween(bare, pull.TargetBranch, headRef, 256<<10); err == nil {
 			data["Diff"] = diff
@@ -399,11 +423,20 @@ func (s *Server) handlePullAction(w http.ResponseWriter, r *http.Request, repo *
 		lock.Lock()
 		defer lock.Unlock()
 		// Pin check: the head you reviewed must still be the head you merge.
-		if pinned := strings.TrimSpace(r.FormValue("head_sha")); pinned != "" {
-			if cur, err := gitops.ResolveRef(bare, headRef); err == nil && cur != pinned {
-				redirect(w, r, back+"?err=Head+moved+since+you+reviewed+it.+Review+the+new+diff+before+merging.")
-				return
-			}
+		// Fail closed: no pin, or an unresolvable head, means no merge.
+		pinned := strings.TrimSpace(r.FormValue("head_sha"))
+		if pinned == "" {
+			redirect(w, r, back+"?err=No+reviewed+head+recorded.+Reload+and+review+the+diff+before+merging.")
+			return
+		}
+		cur, rerr := gitops.ResolveRef(bare, headRef)
+		if rerr != nil {
+			redirect(w, r, back+"?err=Head+could+not+be+verified.+Reload+before+merging.")
+			return
+		}
+		if cur != pinned {
+			redirect(w, r, back+"?err=Head+moved+since+you+reviewed+it.+Review+the+new+diff+before+merging.")
+			return
 		}
 		// Already-contained heads must not fake a merge commit.
 		if contained, err := gitops.IsAncestor(bare, headRef, pull.TargetBranch); err == nil && contained {
@@ -415,7 +448,7 @@ func (s *Server) handlePullAction(w http.ResponseWriter, r *http.Request, repo *
 		if authorEmail == "" {
 			authorEmail = u.Username + "@pocketforge.local"
 		}
-		mergeSha, err := gitops.MergePR(bare, headRef, pull.TargetBranch, fmt.Sprintf("Merge pull request #%d: %s", pull.Number, pull.Title), authorName, authorEmail)
+		mergeSha, err := gitops.MergePR(bare, headRef, pull.TargetBranch, fmt.Sprintf("Merge pull request #%d: %s", pull.Number, pull.Title), authorName, authorEmail, pinned)
 		if err != nil {
 			log.Printf("merge PR #%d failed: %v", pull.Number, err)
 			redirect(w, r, back+"?err="+escapeMsg("Merge+failed:+conflict+or+error.+See+server+log."))
@@ -535,16 +568,23 @@ func (s *Server) handleNewPull(w http.ResponseWriter, r *http.Request, repo *sto
 	data["HeadRepo"] = headRepo
 	data["HeadRepoID"] = headRepoID
 
-	// preview diff if both branches present
+	// preview diff if both branches present (per-user preview ref, cleaned up on return)
 	var headRef string
-	if headBranch != "" && baseBranch != "" {
+	if headBranch != "" && baseBranch != "" && !headRepoInvalid {
 		sameRepo := headRepo != nil && headRepo.ID == repo.ID
 		sourceBare := bare
 		if headRepo != nil {
 			sourceBare = s.BarePath(headRepo)
 		}
-		if ref, err := gitops.EnsurePRRef(bare, sourceBare, headBranch, sameRepo); err == nil {
+		previewRef := "refs/pf/head"
+		if u != nil {
+			previewRef = fmt.Sprintf("refs/pf/preview-u%d", u.ID)
+		}
+		if ref, err := gitops.EnsurePRRefNamed(bare, sourceBare, headBranch, sameRepo, previewRef); err == nil {
 			headRef = ref
+			if !sameRepo {
+				defer gitops.CleanupPRRefNamed(bare, ref)
+			}
 			if stat, err := gitops.DiffStat(bare, baseBranch, headRef); err == nil {
 				data["DiffStat"] = stat
 			}
@@ -588,6 +628,12 @@ func (s *Server) handleNewPull(w http.ResponseWriter, r *http.Request, repo *sto
 			s.render(w, r, "newpull.html", data)
 			return
 		}
+		// validate base branch exists in target repo (no ghost targets)
+		if _, err := gitops.ResolveRef(bare, baseBranch); err != nil {
+			data["Err"] = "Base branch not found."
+			s.render(w, r, "newpull.html", data)
+			return
+		}
 		if headRepo.ID == repo.ID && headBranch == baseBranch {
 			data["Err"] = "Head and base branches are the same."
 			s.render(w, r, "newpull.html", data)
@@ -607,7 +653,14 @@ func (s *Server) handleNewPull(w http.ResponseWriter, r *http.Request, repo *sto
 		}
 		// Empty / already-contained diffs are rejected (headRef computed in preview above)
 		if headRef != "" {
-			if contained, err := gitops.IsAncestor(bare, headRef, baseBranch); err == nil && contained {
+			contained, err := gitops.IsAncestor(bare, headRef, baseBranch)
+			if err != nil {
+				log.Printf("PR create ancestor check failed: %v", err)
+				data["Err"] = "Could not verify the diff. Try Preview diff first."
+				s.render(w, r, "newpull.html", data)
+				return
+			}
+			if contained {
 				data["Err"] = "No changes: head is already contained in the base branch."
 				s.render(w, r, "newpull.html", data)
 				return

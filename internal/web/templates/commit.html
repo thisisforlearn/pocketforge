@@ -2,7 +2,7 @@
 {{template "repohead" .}}
 {{template "repotabs" .}}
 <h1 class="mono" style="font-size:1.05rem"><span class="sha">{{.Commit.Short}}</span> {{.Commit.Subject}}</h1>
-<p class="muted small">{{.Commit.Author}} committed {{datetime .Commit.Date}}{{if .Commit.Parents}} · parent <a class="mono" href="/{{.Repo.OwnerName}}/{{.Repo.Name}}/commit/{{(index (split .Commit.Parents " ") 0)}}">{{sha7 (index (split .Commit.Parents " ") 0)}}</a>{{end}}</p>
+<p class="muted small">{{.Commit.Author}} committed {{datetime .Commit.Date}}{{if .Commit.Parents}} · {{range $i,$p := split .Commit.Parents " "}}{{if $i}} · {{end}}parent <a class="mono" href="/{{$.Repo.OwnerName}}/{{$.Repo.Name}}/commit/{{$p}}">{{sha7 $p}}</a>{{end}}{{end}}</p>
 {{if .CommitBody}}<div class="card"><pre style="white-space:pre-wrap;margin:0;font:inherit">{{.CommitBody}}</pre></div>{{end}}
 {{if .DiffStat}}<h2 class="sec">Changed files</h2><div class="codebox"><pre class="diff">{{.DiffStat}}</pre></div>{{end}}
 <h2 class="sec">Diff</h2>

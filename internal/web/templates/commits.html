@@ -13,8 +13,11 @@
 <td><a class="titlelink" href="/{{$.Repo.OwnerName}}/{{$.Repo.Name}}/commit/{{.Sha}}">{{.Subject}}</a><div class="small faint">{{.Author}} · {{datetime .Date}}</div></td></tr>{{end}}
 </table>
 <div class="rowbtns" style="margin-top:14px">
-{{if gt .Page 1}}<a class="btn small" href="/{{.Repo.OwnerName}}/{{.Repo.Name}}/commits/{{.Branch}}?page={{dec .Page}}">← Newer</a>{{end}}
-{{if .HasNext}}<a class="btn small" href="/{{.Repo.OwnerName}}/{{.Repo.Name}}/commits/{{.Branch}}?page={{inc .Page}}">Older →</a>{{end}}
+{{if gt .Page 1}}<a class="btn small" href="/{{.Repo.OwnerName}}/{{.Repo.Name}}/commits/{{pathEscape .Branch}}?page={{dec .Page}}">← Newer</a>{{end}}
+{{if .HasNext}}<a class="btn small" href="/{{.Repo.OwnerName}}/{{.Repo.Name}}/commits/{{pathEscape .Branch}}?page={{inc .Page}}">Older →</a>{{end}}
 </div>
-{{else}}<div class="card empty">No commits on this branch yet.</div>{{end}}
+{{else}}<div class="card empty">No commits on this branch yet.</div>
+<div class="rowbtns" style="margin-top:14px">
+{{if gt .Page 1}}<a class="btn small" href="/{{.Repo.OwnerName}}/{{.Repo.Name}}/commits/{{pathEscape .Branch}}?page={{dec .Page}}">← Newer</a>{{end}}
+</div>{{end}}
 {{template "foot" .}}

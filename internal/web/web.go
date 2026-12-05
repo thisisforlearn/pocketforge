@@ -11,6 +11,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -57,6 +58,24 @@ func (s *Server) gitAcquire() bool {
 	case s.gitSem <- struct{}{}:
 		return true
 	default:
+		return false
+	}
+}
+
+// gitAcquireWait queues briefly for a git slot instead of instant 503
+// (a git client treats 503 as fatal; a short wait lets a finishing clone free up).
+func (s *Server) gitAcquireWait(r *http.Request) bool {
+	if s.gitAcquire() {
+		return true
+	}
+	t := time.NewTimer(15 * time.Second)
+	defer t.Stop()
+	select {
+	case s.gitSem <- struct{}{}:
+		return true
+	case <-t.C:
+		return false
+	case <-r.Context().Done():
 		return false
 	}
 }
@@ -129,6 +148,15 @@ func New(cfg Config, st *store.Store) (*Server, error) {
 			}
 			return strings.ToUpper(s[:1])
 		},
+		"pathEscape": func(s string) string {
+			// Escape each segment (preserving '/') so '#', '?', spaces and
+			// unicode in branch/tag/file names survive in hrefs.
+			parts := strings.Split(s, "/")
+			for i, p := range parts {
+				parts[i] = url.PathEscape(p)
+			}
+			return strings.Join(parts, "/")
+		},
 		"split": func(s, sep string) []string { return strings.Split(s, sep) },
 		"splitPath": func(s string) []string {
 			if s == "" {
@@ -175,16 +203,26 @@ func New(cfg Config, st *store.Store) (*Server, error) {
 		}
 	}
 	s := &Server{cfg: cfg, store: st, tpl: tpl, secret: secret, loginTry: map[string][]time.Time{}, gitSem: make(chan struct{}, 2)}
-	// Startup sweep: spool dirs from pushes interrupted by LMK/kill in a
-	// previous run (single-process server: nothing live can own them now).
-	if entries, err := os.ReadDir(cfg.DataDir); err == nil {
+	// Startup sweep (age-gated >1h so a second instance sharing the data
+	// dir never loses LIVE spools/clones underneath active writers).
+	sweepOld := func(dir string, prefix string) {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return
+		}
 		for _, e := range entries {
-			if strings.HasPrefix(e.Name(), "push-") {
-				_ = os.RemoveAll(filepath.Join(cfg.DataDir, e.Name()))
+			if prefix != "" && !strings.HasPrefix(e.Name(), prefix) {
+				continue
 			}
+			info, err := e.Info()
+			if err != nil || time.Since(info.ModTime()) < time.Hour {
+				continue
+			}
+			_ = os.RemoveAll(filepath.Join(dir, e.Name()))
 		}
 	}
-	_ = os.RemoveAll(filepath.Join(cfg.ReposDir, "tmp"))
+	sweepOld(cfg.DataDir, "push-")
+	sweepOld(filepath.Join(cfg.ReposDir, "tmp"), "")
 	return s, nil
 }
 
@@ -203,7 +241,7 @@ func (s *Server) Handler() http.Handler {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "same-origin")
 		w.Header().Set("X-Frame-Options", "DENY")
-		w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'self'; img-src 'self' data:; frame-ancestors 'none'")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'self'; img-src 'self' data: https:; frame-ancestors 'none'")
 		w.Header().Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
 		s.route(w, r)
 	})
@@ -212,11 +250,11 @@ func (s *Server) Handler() http.Handler {
 // ---------- common helpers ----------
 
 func (s *Server) currentUser(r *http.Request) *store.User {
-	c, err := r.Cookie("pf_session")
-	if err != nil || c.Value == "" {
+	tok, ok := singleCookie(r, "pf_session")
+	if !ok || tok == "" {
 		return nil
 	}
-	u, err := s.store.SessionUser(c.Value)
+	u, err := s.store.SessionUser(tok)
 	if err != nil {
 		return nil
 	}
@@ -241,7 +279,28 @@ func (s *Server) apiUser(r *http.Request) *store.User {
 }
 
 func reqSecure(r *http.Request) bool {
-	return r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+	if r.TLS != nil {
+		return true
+	}
+	// X-Forwarded-Proto is only honoured behind a trusted proxy you control.
+	if os.Getenv("POCKETFORGE_TRUST_PROXY") == "1" {
+		return strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+	}
+	return false
+}
+
+// singleCookie returns the value only when exactly one cookie of that name
+// is present (duplicate-cookie tossing / session fixation defence).
+func singleCookie(r *http.Request, name string) (string, bool) {
+	n := 0
+	v := ""
+	for _, c := range r.Cookies() {
+		if c.Name == name {
+			n++
+			v = c.Value
+		}
+	}
+	return v, n == 1
 }
 
 func (s *Server) sessionCSRF(sess string) string {
@@ -254,8 +313,8 @@ func (s *Server) csrfToken(w http.ResponseWriter, r *http.Request) string {
 	// Logged-in: token is HMAC-bound to the session (rotates on login/logout,
 	// cannot be planted via a sibling-subdomain cookie). Anonymous: random
 	// double-submit cookie.
-	if c, err := r.Cookie("pf_session"); err == nil && c.Value != "" {
-		return s.sessionCSRF(c.Value)
+	if tok, ok := singleCookie(r, "pf_session"); ok && tok != "" {
+		return s.sessionCSRF(tok)
 	}
 	if c, err := r.Cookie("pf_csrf"); err == nil && c.Value != "" {
 		return c.Value
@@ -272,8 +331,8 @@ func (s *Server) csrfToken(w http.ResponseWriter, r *http.Request) string {
 
 func (s *Server) checkCSRF(w http.ResponseWriter, r *http.Request) bool {
 	var expected string
-	if c, err := r.Cookie("pf_session"); err == nil && c.Value != "" {
-		expected = s.sessionCSRF(c.Value)
+	if tok, ok := singleCookie(r, "pf_session"); ok && tok != "" {
+		expected = s.sessionCSRF(tok)
 	} else if c, err := r.Cookie("pf_csrf"); err == nil && c.Value != "" {
 		expected = c.Value
 	}
@@ -458,6 +517,22 @@ func (s *Server) noteLoginTry(key string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.loginTry[key] = append(s.loginTry[key], time.Now())
+	// Opportunistic prune so rotating usernames/IPs can't grow the map forever.
+	if len(s.loginTry) > 10000 {
+		now := time.Now()
+		for k, ts := range s.loginTry {
+			alive := false
+			for _, t := range ts {
+				if now.Sub(t) < 5*time.Minute {
+					alive = true
+					break
+				}
+			}
+			if !alive {
+				delete(s.loginTry, k)
+			}
+		}
+	}
 }
 
 // authKey scopes throttling to IP+account (per-IP alone either misses

@@ -4,12 +4,14 @@ import (
 	"fmt"
 	"html/template"
 	"log"
+	"mime"
 	"net/http"
 	"net/url"
 	"os"
 	"path"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 
 	"pocketforge/internal/gitops"
 	"pocketforge/internal/markdown"
@@ -25,15 +27,15 @@ func (s *Server) canCreateRepoFor(u *store.User, ownerKind string, ownerID int64
 	if ownerKind == "org" {
 		// Org-owned creation requires org admin (or instance admin) —
 		// the personal can_create flag alone must NEVER create repos
-		// inside someone else's org.
-		if u.IsAdmin {
-			return true
-		}
+		// inside someone else's org. Org must exist even for instance admins.
 		if ownerID <= 0 {
 			return false
 		}
 		if _, err := s.store.OrgByID(ownerID); err != nil {
 			return false
+		}
+		if u.IsAdmin {
+			return true
 		}
 		return s.store.OrgRole(ownerID, u.ID) == "admin"
 	}
@@ -52,13 +54,33 @@ func resolveBranchSegs(bare string, segs []string) (string, []string, bool) {
 	for _, b := range branches {
 		set[b.Name] = true
 	}
-	for n := len(segs); n >= 1; n-- {
-		cand := strings.Join(segs[:n], "/")
-		if set[cand] {
-			return cand, segs[n:], true
+	var matches []int
+	for n := 1; n <= len(segs); n++ {
+		if set[strings.Join(segs[:n], "/")] {
+			matches = append(matches, n)
 		}
 	}
-	return "", segs, false
+	if len(matches) == 0 {
+		return "", segs, false
+	}
+	// Overlapping branch names (feature + feature/login): pick the longest
+	// prefix whose remaining path actually exists; fall back to longest.
+	for i := len(matches) - 1; i >= 0; i-- {
+		n := matches[i]
+		cand := strings.Join(segs[:n], "/")
+		rest := segs[n:]
+		if len(rest) == 0 {
+			if len(matches) == 1 {
+				return cand, rest, true
+			}
+			continue // ambiguous bare branch: longest wins below
+		}
+		if _, err := gitops.Tree(bare, cand, strings.Join(rest, "/")); err == nil {
+			return cand, rest, true
+		}
+	}
+	n := matches[len(matches)-1]
+	return strings.Join(segs[:n], "/"), segs[n:], true
 }
 
 func (s *Server) handleNewRepo(w http.ResponseWriter, r *http.Request) {
@@ -76,7 +98,7 @@ func (s *Server) handleNewRepo(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		s.render(w, r, "newrepo.html", map[string]any{
-			"Title": "New repository", "Orgs": orgs, "CanCreate": canAny,
+			"Title": "New repository", "Orgs": orgs, "CanCreate": canAny, "NameInput": "", "DescInput": "",
 		})
 	case http.MethodPost:
 		s.form(w, r)
@@ -96,17 +118,34 @@ func (s *Server) handleNewRepo(w http.ResponseWriter, r *http.Request) {
 		} else {
 			ownerKind = "user"
 		}
+		renderErr := func(msg string) {
+			orgs, _ := s.store.OrgsForUser(u.ID)
+			canAny := s.canCreateRepoFor(u, "user", u.ID)
+			for _, o := range orgs {
+				if s.store.OrgRole(o.ID, u.ID) == "admin" {
+					canAny = true
+				}
+			}
+			s.render(w, r, "newrepo.html", map[string]any{
+				"Title": "New repository", "Orgs": orgs, "CanCreate": canAny,
+				"NameInput": name, "DescInput": desc, "Err": msg,
+			})
+		}
 		if !validRepoName(name) {
-			redirect(w, r, "/new?err=Invalid+repository+name")
+			renderErr("Invalid repository name.")
 			return
 		}
 		if !s.canCreateRepoFor(u, ownerKind, ownerID) {
-			redirect(w, r, "/new?err=You+need+admin+approval+to+create+repositories+(forking+is+allowed)")
+			renderErr("You need admin approval to create repositories (forking is allowed).")
+			return
+		}
+		if ownerKind == "user" && s.store.RepoCountForUser(u.ID) >= 500 {
+			renderErr("Repository limit (500) reached.")
 			return
 		}
 		repo, err := s.store.CreateRepo(ownerKind, ownerID, name, desc, vis, nil)
 		if err != nil {
-			redirect(w, r, "/new?err=Repository+name+taken+or+invalid")
+			renderErr("Repository name taken or invalid.")
 			return
 		}
 		bare := s.BarePath(repo)
@@ -150,6 +189,7 @@ func (s *Server) handleFork(w http.ResponseWriter, r *http.Request) {
 		orgs, _ := s.store.OrgsForUser(u.ID)
 		s.render(w, r, "newrepo.html", map[string]any{
 			"Title": "Fork " + repo.Name, "IsFork": true, "Source": repo, "Orgs": orgs, "CanCreate": true,
+			"NameInput": repo.Name, "DescInput": repo.Description,
 		})
 	case http.MethodPost:
 		s.form(w, r)
@@ -160,16 +200,27 @@ func (s *Server) handleFork(w http.ResponseWriter, r *http.Request) {
 		if name == "" {
 			name = repo.Name
 		}
+		renderForkErr := func(msg string) {
+			orgs, _ := s.store.OrgsForUser(u.ID)
+			s.render(w, r, "newrepo.html", map[string]any{
+				"Title": "Fork " + repo.Name, "IsFork": true, "Source": repo, "Orgs": orgs, "CanCreate": true,
+				"NameInput": name, "DescInput": r.FormValue("description"), "Err": msg,
+			})
+		}
 		if !validRepoName(name) {
-			redirect(w, r, "/"+repo.OwnerName+"/"+repo.Name+"/fork?err=Invalid+name")
+			renderForkErr("Invalid name.")
 			return
 		}
 		ownerKind, ownerID := "user", u.ID
 		if r.FormValue("owner_kind") == "org" {
 			var oid int64
 			fmt.Sscanf(r.FormValue("owner_id"), "%d", &oid)
+			if _, err := s.store.OrgByID(oid); err != nil {
+				renderForkErr("Organization not found.")
+				return
+			}
 			if s.store.OrgRole(oid, u.ID) != "admin" && !u.IsAdmin {
-				redirect(w, r, "/"+repo.OwnerName+"/"+repo.Name+"/fork?err=Org+admin+only")
+				renderForkErr("Org admin only.")
 				return
 			}
 			ownerKind, ownerID = "org", oid
@@ -183,8 +234,8 @@ func (s *Server) handleFork(w http.ResponseWriter, r *http.Request) {
 				vis = r.FormValue("visibility")
 			}
 		}
-		if mine, _ := s.store.ReposForUser(u.ID); len(mine) >= 500 {
-			redirect(w, r, "/"+repo.OwnerName+"/"+repo.Name+"/fork?err=Repository+limit+(500)+reached")
+		if s.store.RepoCountForUser(u.ID) >= 500 {
+			renderForkErr("Repository limit (500) reached.")
 			return
 		}
 		forkDesc := r.FormValue("description")
@@ -193,7 +244,7 @@ func (s *Server) handleFork(w http.ResponseWriter, r *http.Request) {
 		}
 		forked, err := s.store.CreateRepo(ownerKind, ownerID, name, forkDesc, vis, &repo.ID)
 		if err != nil {
-			redirect(w, r, "/"+repo.OwnerName+"/"+repo.Name+"/fork?err=Name+taken+in+your+account")
+			renderForkErr("Name taken in your account.")
 			return
 		}
 		if err := gitops.CopyBare(s.BarePath(repo), s.BarePath(forked)); err != nil {
@@ -351,7 +402,15 @@ func (s *Server) renderRepoTree(w http.ResponseWriter, r *http.Request, repo *st
 				ln := strings.ToLower(e.Name)
 				if e.Type == "blob" && (ln == "readme.md" || ln == "readme" || ln == "readme.markdown" || ln == "readme.rst" || ln == "readme.txt") {
 					if content, err := gitops.ShowFile(bare, branch, e.Name); err == nil {
-						data["ReadmeHTML"] = template.HTML(markdown.Render(string(content)))
+						escBranch := strings.Join(func() []string {
+							ps := strings.Split(branch, "/")
+							for i, p := range ps {
+								ps[i] = url.PathEscape(p)
+							}
+							return ps
+						}(), "/")
+						prefix := "/" + repo.OwnerName + "/" + repo.Name
+						data["ReadmeHTML"] = template.HTML(markdown.RenderBase(string(content), prefix+"/blob/"+escBranch, prefix+"/raw/"+escBranch))
 					}
 					break
 				}
@@ -416,13 +475,31 @@ func (s *Server) handleRepoFile(w http.ResponseWriter, r *http.Request, owner, n
 		http.Error(w, "bad path", 400)
 		return
 	}
+	if qb := r.URL.Query().Get("branch"); qb != "" {
+		branch = qb
+	}
 	data := s.repoViewData(repo, s.currentUser(r))
 	data["Title"] = filepathQS + " · " + repo.OwnerName + "/" + repo.Name
 	data["Branch"] = branch
 	data["FilePath"] = filepathQS
+	data["FileName"] = path.Base(filepathQS)
 	branches, _ := gitops.ListBranches(bare)
 	data["Branches"] = branches
 	data["Dir"] = path.Dir(filepathQS)
+	// linked crumbs for directory segments
+	{
+		type crumb struct{ Name, Path string }
+		var crumbs []crumb
+		dir := path.Dir(filepathQS)
+		if dir != "." && dir != "" {
+			acc := ""
+			for _, sg := range strings.Split(dir, "/") {
+				acc = strings.TrimPrefix(acc+"/"+sg, "/")
+				crumbs = append(crumbs, crumb{Name: sg, Path: acc})
+			}
+		}
+		data["FileCrumbs"] = crumbs
+	}
 
 	const limit = 2 << 20
 	content, truncated, err := gitops.ShowFileLimitedTrunc(bare, branch, filepathQS, limit)
@@ -431,18 +508,39 @@ func (s *Server) handleRepoFile(w http.ResponseWriter, r *http.Request, owner, n
 		http.Error(w, "file not found", 404)
 		return
 	}
-	data["FileSize"] = len(content)
-	// binary check
+	data["FileSize"] = int64(len(content))
+	// Real size from the tree entry when available (fetched length is capped).
+	{
+		parent := path.Dir(filepathQS)
+		if parent == "." {
+			parent = ""
+		}
+		if entries, terr := gitops.Tree(bare, branch, parent); terr == nil {
+			base := path.Base(filepathQS)
+			for _, e := range entries {
+				if e.Name == base && e.Size >= 0 {
+					data["FileSize"] = e.Size
+				}
+			}
+		}
+	}
+	// binary check: NUL byte or invalid UTF-8 (trimmed at a rune boundary)
 	isBin := false
 	probe := content
 	if len(probe) > 8192 {
 		probe = probe[:8192]
+		for len(probe) > 0 && !utf8.Valid(probe) && len(probe) > 8189 {
+			probe = probe[:len(probe)-1]
+		}
 	}
 	for _, b := range probe {
 		if b == 0 {
 			isBin = true
 			break
 		}
+	}
+	if !isBin && !utf8.Valid(probe) {
+		isBin = true
 	}
 	data["IsBinary"] = isBin
 	if !isBin {
@@ -452,6 +550,46 @@ func (s *Server) handleRepoFile(w http.ResponseWriter, r *http.Request, owner, n
 	}
 	// last commit touching file (approx: log -- path via gitops.Log doesn't support path; skip)
 	s.render(w, r, "file.html", data)
+}
+
+// handleRepoRaw serves a file's raw bytes (README relative images etc.).
+func (s *Server) handleRepoRaw(w http.ResponseWriter, r *http.Request, owner, name string, rest []string) {
+	repo, ok := s.loadRepo(w, r, owner, name)
+	if !ok {
+		return
+	}
+	if len(rest) < 3 {
+		http.Error(w, "bad file path", 400)
+		return
+	}
+	bare := s.BarePath(repo)
+	branch, remaining, resolved := resolveBranchSegs(bare, rest[1:])
+	if !resolved || len(remaining) == 0 {
+		http.Error(w, "not found", 404)
+		return
+	}
+	fp := strings.Join(remaining, "/")
+	if cp, okc := cleanSubpath(fp); okc {
+		fp = cp
+	} else {
+		http.Error(w, "bad path", 400)
+		return
+	}
+	content, _, err := gitops.ShowFileLimitedTrunc(bare, branch, fp, 64<<20)
+	if err != nil {
+		http.Error(w, "file not found", 404)
+		return
+	}
+	ctype := ""
+	if ext := path.Ext(fp); ext != "" {
+		ctype = mime.TypeByExtension(strings.ToLower(ext))
+	}
+	if ctype == "" {
+		ctype = http.DetectContentType(content)
+	}
+	w.Header().Set("Content-Type", ctype)
+	w.Header().Set("Cache-Control", "private, max-age=60")
+	_, _ = w.Write(content)
 }
 
 func (s *Server) handleRepoCommits(w http.ResponseWriter, r *http.Request, owner, name string, rest []string) {
@@ -475,7 +613,10 @@ func (s *Server) handleRepoCommits(w http.ResponseWriter, r *http.Request, owner
 	if !validRefName(branch) && branch != repo.DefaultBranch {
 		// still allow resolution check below to 404 with a clean message
 	}
-	branches, _ := gitops.ListBranches(bare)
+	branches, berr := gitops.ListBranches(bare)
+	if berr != nil {
+		log.Printf("list branches failed: %v", berr)
+	}
 	branchExists := len(branches) == 0
 	for _, b := range branches {
 		if b.Name == branch {
@@ -504,6 +645,9 @@ func (s *Server) handleRepoCommits(w http.ResponseWriter, r *http.Request, owner
 	data["Commits"] = commits
 	data["Page"] = page
 	data["HasNext"] = hasNext
+	if berr != nil {
+		data["Err"] = "Could not load branches from git (see server log)."
+	}
 	s.render(w, r, "commits.html", data)
 }
 
@@ -528,6 +672,12 @@ func (s *Server) handleRepoCommit(w http.ResponseWriter, r *http.Request, owner,
 	if err != nil {
 		http.Error(w, "commit not found", 404)
 		return
+	}
+	// Body is full %B (subject included) — strip the subject line we already show.
+	if parts := strings.SplitN(body, "\n", 2); len(parts) == 2 && strings.TrimSpace(parts[0]) == commit.Subject {
+		body = strings.TrimPrefix(parts[1], "\n")
+	} else if strings.TrimSpace(body) == commit.Subject {
+		body = ""
 	}
 	base := emptyTreeHash
 	if commit.Parents != "" {
@@ -584,6 +734,7 @@ func (s *Server) handleBranches(w http.ResponseWriter, r *http.Request, owner, n
 	}
 	branches, _ := gitops.ListBranches(bare)
 	data := s.repoViewData(repo, s.currentUser(r))
+	data["Tab"] = "branches"
 	data["Title"] = "Branches · " + repo.OwnerName + "/" + repo.Name
 	data["Branches"] = branches
 	s.render(w, r, "branches.html", data)
@@ -702,6 +853,7 @@ func (s *Server) handleRepoSettings(w http.ResponseWriter, r *http.Request, owne
 	hooks, _ := s.store.ListWebhooks(repo.ID)
 	branches, _ := gitops.ListBranches(s.BarePath(repo))
 	data := s.repoViewData(repo, u)
+	data["Tab"] = "settings"
 	data["Title"] = "Settings · " + repo.OwnerName + "/" + repo.Name
 	data["Collaborators"] = collabs
 	data["CollabPerms"] = perms
@@ -750,6 +902,7 @@ func (s *Server) handleCompare(w http.ResponseWriter, r *http.Request, owner, na
 	}
 	stat, _ := gitops.DiffStat(bare, base, head)
 	data := s.repoViewData(repo, s.currentUser(r))
+	data["Tab"] = "code"
 	data["Title"] = "Compare · " + repo.OwnerName + "/" + repo.Name
 	data["Base"] = base
 	data["Head"] = head
@@ -803,7 +956,8 @@ func (s *Server) handleArchive(w http.ResponseWriter, r *http.Request, owner, na
 		ctype = "application/gzip"
 	}
 	w.Header().Set("Content-Type", ctype)
-	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%s-%s.%s", repo.Name, ref, format))
+	safeRef := strings.ReplaceAll(ref, "/", "-")
+	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=\"%s-%s.%s\"", repo.Name, safeRef, format))
 	_, _ = copyBuffer(w, pipe)
 }
 
@@ -848,6 +1002,10 @@ func (s *Server) handleReleases(w http.ResponseWriter, r *http.Request, owner, n
 		if target == "" {
 			target = repo.DefaultBranch
 		}
+		if !validRefName(target) && !regexp.MustCompile(`^[a-fA-F0-9]{7,40}$`).MatchString(target) {
+			redirect(w, r, "/"+repo.OwnerName+"/"+repo.Name+"/releases?err=Invalid+target")
+			return
+		}
 		if _, err := gitops.ResolveRef(bare, target); err != nil {
 			redirect(w, r, "/"+repo.OwnerName+"/"+repo.Name+"/releases?err=Target+branch+or+commit+not+found")
 			return
@@ -868,12 +1026,19 @@ func (s *Server) handleReleases(w http.ResponseWriter, r *http.Request, owner, n
 		redirect(w, r, "/"+repo.OwnerName+"/"+repo.Name+"/releases?msg=Release+created")
 		return
 	}
-	releases, _ := s.store.ListReleases(repo.ID)
-	tags, _ := gitops.ListTags(bare)
+	releases, rerr := s.store.ListReleases(repo.ID)
+	tags, terr := gitops.ListTags(bare)
+	if rerr != nil || terr != nil {
+		log.Printf("releases load failed: %v %v", rerr, terr)
+	}
 	data := s.repoViewData(repo, u)
+	data["Tab"] = "releases"
 	data["Title"] = "Releases · " + repo.OwnerName + "/" + repo.Name
 	data["Releases"] = releases
 	data["Tags"] = tags
+	if rerr != nil || terr != nil {
+		data["Err"] = "Could not load all releases/tags (see server log)."
+	}
 	data["CanWrite"] = s.store.CanWrite(repo, u)
 	s.render(w, r, "releases.html", data)
 }

@@ -8,14 +8,15 @@
 {{if .Pull.Body}}<div class="card md">{{.Pull.Body | md}}</div>{{end}}
 {{if eq .Pull.State "merged"}}<div class="flash">Merged {{if .Pull.MergedAt}}on {{datetime .Pull.MergedAt}}{{end}}{{if .Pull.MergeCommit}} · merge commit <a class="mono" href="/{{.Repo.OwnerName}}/{{.Repo.Name}}/commit/{{.Pull.MergeCommit}}">{{sha7 .Pull.MergeCommit}}</a>{{end}}</div>{{end}}
 {{if .HeadMissing}}<div class="errbox">⚠ The source branch or fork repository for this pull request no longer exists, so its changes can't be shown or merged. Close this pull request if the work is gone.</div>{{end}}
+{{if .TargetMissing}}<div class="errbox">⚠ The target branch <span class="mono">{{.Pull.TargetBranch}}</span> no longer exists, so this pull request can't be merged. Close it below.</div>{{end}}
 
 {{if .DiffStat}}<h2 class="sec">Files changed</h2><div class="codebox"><pre class="diff">{{.DiffStat}}</pre></div>{{end}}
 {{if .Diff}}<h2 class="sec">Changes</h2><div class="codebox diff">{{range splitLines .Diff}}<div class="{{diffClass .}}">{{.}}</div>{{end}}</div>
 {{if .DiffTruncated}}<p class="hint">Diff truncated at 256 KB. Clone to see all.</p>{{end}}{{end}}
 
-{{if and (eq .Pull.State "open") (not .HeadMissing)}}
+{{if eq .Pull.State "open"}}
 <div class="rowbtns" style="margin:16px 0">
-{{if .CanWrite}}<form method="post" class="inlineform" onsubmit="return confirm('Merge this pull request into {{.Pull.TargetBranch}}?')"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="action" value="merge"><input type="hidden" name="head_sha" value="{{.HeadSha}}"><button class="btn primary" type="submit">Merge pull request</button></form>{{end}}
+{{if and .CanWrite (not .HeadMissing) (not .TargetMissing)}}<form method="post" class="inlineform" onsubmit="return confirm('Merge this pull request into {{.Pull.TargetBranch}}?')"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="action" value="merge"><input type="hidden" name="head_sha" value="{{.HeadSha}}"><button class="btn primary" type="submit">Merge pull request</button></form>{{end}}
 {{if or .CanWrite (and .User (eq .User.Username .Pull.Author))}}<form method="post" class="inlineform"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="action" value="close"><button class="btn" type="submit">Close pull request</button></form>{{end}}
 </div>
 {{end}}
@@ -25,7 +26,7 @@
 </div>
 {{if .User}}<div class="card"><form method="post">
 <input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="action" value="comment">
-<div class="field"><label>Comment</label><textarea name="body" required placeholder="Comment (Markdown supported)"></textarea></div>
+<div class="field"><label for="cm-body">Comment</label><textarea id="cm-body" name="body" required placeholder="Comment (Markdown supported)"></textarea></div>
 <button class="btn primary" type="submit">Comment</button></form></div>
 {{else}}<p class="muted small">Sign in to comment.</p>{{end}}
 {{template "foot" .}}

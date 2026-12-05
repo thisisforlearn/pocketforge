@@ -16,8 +16,8 @@
 {{if .User}}<div class="card"><h2 class="sec" style="margin-top:0">Open a new issue</h2>
 <form method="post" action="/{{.Repo.OwnerName}}/{{.Repo.Name}}/issues">
 <input type="hidden" name="csrf" value="{{.CSRF}}">
-<div class="field"><label>Title *</label><input type="text" name="title" required></div>
-<div class="field"><label>Details</label><textarea name="body" placeholder="Markdown supported"></textarea></div>
+<div class="field"><label for="is-title">Title *</label><input id="is-title" type="text" name="title" required></div>
+<div class="field"><label for="is-body">Details</label><textarea id="is-body" name="body" placeholder="Markdown supported"></textarea></div>
 <button class="btn primary" type="submit">Open issue</button>
 </form></div>
 {{else}}<p class="muted small">Sign in to open an issue.</p>{{end}}

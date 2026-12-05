@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	_ "modernc.org/sqlite"
 )
@@ -302,15 +303,26 @@ CREATE INDEX IF NOT EXISTS idx_repos_owner ON repos(owner_kind,owner_id,name);
 	// Additive migrations for pre-existing databases (ignore "duplicate column").
 	_, _ = s.DB.Exec(`ALTER TABLE tokens ADD COLUMN expires_at TEXT NOT NULL DEFAULT ''`)
 	_, _ = s.DB.Exec(`ALTER TABLE tokens ADD COLUMN scope TEXT NOT NULL DEFAULT 'write'`)
+	// Backfill legacy tokens: 90-day grace from upgrade, then they expire.
+	_, _ = s.DB.Exec(`UPDATE tokens SET expires_at=datetime('now','+90 days') WHERE expires_at=''`)
+	_, _ = s.DB.Exec(`UPDATE tokens SET scope='write' WHERE scope=''`)
+	_, _ = s.DB.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
 	// Purge long-expired sessions opportunistically.
 	_, _ = s.DB.Exec(`DELETE FROM sessions WHERE expires_at < datetime('now')`)
 	return nil
 }
 
 func clampText(s string, maxRunes int) string {
-	r := []rune(s)
-	if len(r) > maxRunes {
-		return string(r[:maxRunes])
+	// RuneCount allocates nothing; only walk decode when actually over.
+	if utf8.RuneCountInString(s) <= maxRunes {
+		return s
+	}
+	n := 0
+	for i := range s {
+		if n == maxRunes {
+			return s[:i]
+		}
+		n++
 	}
 	return s
 }
@@ -417,6 +429,14 @@ func (s *Store) Register(username, email, password string) (*User, error) {
 		return nil, err
 	}
 	defer tx.Rollback()
+	// Shared user/org namespace: a username may not shadow an org (and vice versa).
+	var orgClash int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM orgs WHERE name=? COLLATE NOCASE`, username).Scan(&orgClash); err != nil {
+		return nil, err
+	}
+	if orgClash > 0 {
+		return nil, ErrExists
+	}
 	var count int
 	if err := tx.QueryRow(`SELECT COUNT(*) FROM users`).Scan(&count); err != nil {
 		return nil, err
@@ -505,6 +525,17 @@ func (s *Store) Authenticate(username, password string) (*User, error) {
 	if !CheckPassword(u.PassHash, password) {
 		return nil, ErrNotFound
 	}
+	// Transparent rehash when stored cost is below current policy (closes
+	// the legacy-hash timing gap over successive logins).
+	var storedIter int
+	if parts := strings.Split(u.PassHash, "$"); len(parts) == 4 {
+		fmt.Sscanf(parts[1], "%d", &storedIter)
+	}
+	if storedIter > 0 && storedIter < pbkdf2Iter {
+		if h, err := HashPassword(password); err == nil {
+			_, _ = s.DB.Exec(`UPDATE users SET pass_hash=? WHERE id=?`, h, u.ID)
+		}
+	}
 	return u, nil
 }
 func (s *Store) ListUsers() ([]*User, error) {
@@ -540,7 +571,7 @@ func (s *Store) SetAdmin(userID int64, v bool) error {
 	return err
 }
 func (s *Store) UpdateProfile(userID int64, display, bio string) error {
-	_, err := s.DB.Exec(`UPDATE users SET display_name=?, bio=? WHERE id=?`, strings.TrimSpace(display), strings.TrimSpace(bio), userID)
+	_, err := s.DB.Exec(`UPDATE users SET display_name=?, bio=? WHERE id=?`, clampText(strings.TrimSpace(display), 100), clampText(strings.TrimSpace(bio), 2000), userID)
 	return err
 }
 func (s *Store) SetPassword(userID int64, pw string) error {
@@ -733,6 +764,11 @@ func (s *Store) RegistrationOpen() bool {
 
 func (s *Store) CreateOrg(name string, creatorID int64) (*Org, error) {
 	name = strings.ToLower(strings.TrimSpace(name))
+	var userClash int
+	_ = s.DB.QueryRow(`SELECT COUNT(*) FROM users WHERE username=? COLLATE NOCASE`, name).Scan(&userClash)
+	if userClash > 0 {
+		return nil, ErrExists // shared namespace with usernames
+	}
 	res, err := s.DB.Exec(`INSERT INTO orgs(name,creator_id) VALUES(?,?)`, name, creatorID)
 	if err != nil {
 		if strings.Contains(err.Error(), "UNIQUE") {
@@ -854,7 +890,7 @@ func (s *Store) CreateRepo(ownerKind string, ownerID int64, name, desc, vis stri
 		return nil, ErrValidation
 	}
 	if vis == "" {
-		vis = "public" // explicit default for create (callers validate when they accept user input)
+		vis = "private" // fail closed on omitted visibility
 	}
 	if vis != "private" && vis != "public" {
 		return nil, ErrValidation // fail closed on typos like "Private"
@@ -920,9 +956,7 @@ func (s *Store) listRepos(query string, args ...any) ([]*Repo, error) {
 	return out, rows.Err()
 }
 func (s *Store) ListPublicRepos(limit int) ([]*Repo, error) {
-	if limit <= 0 {
-		limit = 100
-	}
+	limit = clampLimit(limit, 100, 500)
 	return s.listRepos(`SELECT `+repoCols+repoJoin+` WHERE r.visibility='public' ORDER BY r.updated_at DESC LIMIT ?`, limit)
 }
 func (s *Store) SearchRepos(q string, limit int) ([]*Repo, error) {
@@ -931,7 +965,16 @@ func (s *Store) SearchRepos(q string, limit int) ([]*Repo, error) {
 	return s.listRepos(`SELECT `+repoCols+repoJoin+` WHERE r.visibility='public' AND (r.name LIKE ? OR r.description LIKE ?) ORDER BY r.updated_at DESC LIMIT ?`, like, like, limit)
 }
 func (s *Store) ReposByOwnerName(owner string) ([]*Repo, error) {
-	return s.listRepos(`SELECT `+repoCols+repoJoin+` WHERE (u.username=? COLLATE NOCASE OR o.name=? COLLATE NOCASE) ORDER BY r.name LIMIT 200`, owner, owner)
+	// Indexed two-step (was OR-join scan).
+	var uid int64
+	if err := s.DB.QueryRow(`SELECT id FROM users WHERE username=? COLLATE NOCASE`, owner).Scan(&uid); err == nil {
+		return s.listRepos(`SELECT `+repoCols+repoJoin+` WHERE r.owner_kind='user' AND r.owner_id=? ORDER BY r.name LIMIT 200`, uid)
+	}
+	var oid int64
+	if err := s.DB.QueryRow(`SELECT id FROM orgs WHERE name=? COLLATE NOCASE`, owner).Scan(&oid); err == nil {
+		return s.listRepos(`SELECT `+repoCols+repoJoin+` WHERE r.owner_kind='org' AND r.owner_id=? ORDER BY r.name LIMIT 200`, oid)
+	}
+	return nil, nil
 }
 func (s *Store) ReposForUser(userID int64) ([]*Repo, error) {
 	own, err := s.listRepos(`SELECT `+repoCols+repoJoin+` WHERE (r.owner_kind='user' AND r.owner_id=?) OR r.id IN (SELECT repo_id FROM collaborators WHERE user_id=?) ORDER BY r.updated_at DESC LIMIT 200`, userID, userID)
@@ -1086,7 +1129,7 @@ func (s *Store) CreateIssue(repoID, authorID int64, title, body string) (*Issue,
 	if err := tx.QueryRow(`SELECT COALESCE(MAX(number),0)+1 FROM issues WHERE repo_id=?`, repoID).Scan(&num); err != nil {
 		return nil, err
 	}
-	res, err := tx.Exec(`INSERT INTO issues(repo_id,number,author_id,title,body) VALUES(?,?,?,?,?)`, repoID, num, authorID, title, body)
+	res, err := tx.Exec(`INSERT INTO issues(repo_id,number,author_id,title,body) VALUES(?,?,?,?,?)`, repoID, num, authorID, clampText(title, 200), clampText(body, 65536))
 	if err != nil {
 		return nil, err
 	}
@@ -1138,7 +1181,7 @@ func (s *Store) SetIssueState(id int64, state string) error {
 	return err
 }
 func (s *Store) CreateComment(targetType string, targetID, authorID int64, body string) error {
-	_, err := s.DB.Exec(`INSERT INTO comments(target_type,target_id,author_id,body) VALUES(?,?,?,?)`, targetType, targetID, authorID, body)
+	_, err := s.DB.Exec(`INSERT INTO comments(target_type,target_id,author_id,body) VALUES(?,?,?,?)`, targetType, targetID, authorID, clampText(body, 65536))
 	return err
 }
 func (s *Store) ListComments(targetType string, targetID int64) ([]*Comment, error) {
@@ -1228,7 +1271,9 @@ func (s *Store) PullByID(id int64) (*Pull, error) {
 	return p, nil
 }
 func (s *Store) ListPulls(repoID int64, state string) ([]*Pull, error) {
-	q := `SELECT ` + pullCols + pullJoin + ` WHERE p.repo_id=?`
+	// List view omits body (detail view fetches it via PullByNumber).
+	cols := strings.Replace(pullCols, "p.body", "''", 1)
+	q := `SELECT ` + cols + pullJoin + ` WHERE p.repo_id=?`
 	args := []any{repoID}
 	if state != "" && state != "all" {
 		q += ` AND p.state=?`
@@ -1282,7 +1327,7 @@ func (s *Store) SetPullMerged(id, mergedBy int64, commit string) error {
 // ---------- releases / webhooks ----------
 
 func (s *Store) CreateRelease(repoID, authorID int64, tag, name, notes string) (*Release, error) {
-	res, err := s.DB.Exec(`INSERT INTO releases(repo_id,tag,name,notes,author_id) VALUES(?,?,?,?,?)`, repoID, tag, name, notes, authorID)
+	res, err := s.DB.Exec(`INSERT INTO releases(repo_id,tag,name,notes,author_id) VALUES(?,?,?,?,?)`, repoID, tag, clampText(name, 200), clampText(notes, 65536), authorID)
 	if err != nil {
 		if strings.Contains(err.Error(), "UNIQUE") {
 			return nil, ErrExists
@@ -1319,7 +1364,7 @@ func (s *Store) DeleteRelease(repoID int64, tag string) error {
 	return err
 }
 func (s *Store) CreateWebhook(repoID int64, url, secret, events string) error {
-	_, err := s.DB.Exec(`INSERT INTO webhooks(repo_id,url,secret,events) VALUES(?,?,?,?)`, repoID, url, secret, events)
+	_, err := s.DB.Exec(`INSERT INTO webhooks(repo_id,url,secret,events) VALUES(?,?,?,?)`, repoID, clampText(url, 2000), clampText(secret, 500), clampText(events, 500))
 	return err
 }
 func (s *Store) ListWebhooks(repoID int64) ([]*Webhook, error) {
@@ -1346,12 +1391,19 @@ func (s *Store) DeleteWebhook(repoID, id int64) error {
 	_, err := s.DB.Exec(`DELETE FROM webhooks WHERE id=? AND repo_id=?`, id, repoID)
 	return err
 }
+func (s *Store) RepoCountForUser(userID int64) int {
+	var n int
+	_ = s.DB.QueryRow(`SELECT COUNT(*) FROM repos WHERE owner_kind='user' AND owner_id=?`, userID).Scan(&n)
+	return n
+}
+
 func (s *Store) RepoStats() (users, repos int) {
 	_ = s.DB.QueryRow(`SELECT COUNT(*) FROM users`).Scan(&users)
 	_ = s.DB.QueryRow(`SELECT COUNT(*) FROM repos`).Scan(&repos)
 	return
 }
 func (s *Store) SearchUsers(q string, limit int) ([]*User, error) {
+	limit = clampLimit(limit, 20, 100)
 	rows, err := s.DB.Query(`SELECT `+userCols+` FROM users WHERE username LIKE ? ORDER BY username LIMIT ?`, "%"+q+"%", limit)
 	if err != nil {
 		return nil, err

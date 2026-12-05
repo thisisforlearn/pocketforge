@@ -2,8 +2,8 @@
 <h1 style="font-size:1.35rem">Settings — @{{.User.Username}}</h1>
 <div class="card"><h2 class="sec" style="margin-top:0">Profile</h2>
 <form method="post"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="action" value="profile">
-<div class="field"><label>Display name</label><input type="text" name="display_name" value="{{.Profile.DisplayName}}"></div>
-<div class="field"><label>Bio</label><textarea name="bio" style="min-height:70px">{{.Profile.Bio}}</textarea></div>
+<div class="field"><label for="pf-display">Display name</label><input id="pf-display" type="text" name="display_name" value="{{.Profile.DisplayName}}"></div>
+<div class="field"><label for="pf-bio">Bio</label><textarea id="pf-bio" name="bio" style="min-height:70px">{{.Profile.Bio}}</textarea></div>
 <button class="btn primary" type="submit">Save profile</button></form>
 <div class="kv" style="margin-top:14px">
 <span class="muted">Repo creation</span><span>{{if or .User.IsAdmin .User.CanCreateRepo}}✅ allowed{{else}}⏳ needs admin approval (forks always allowed){{end}}</span>
@@ -13,8 +13,8 @@
 
 <div class="card"><h2 class="sec" style="margin-top:0">Change password</h2>
 <form method="post"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="action" value="password">
-<div class="field"><label>Current password</label><input type="password" name="current" required autocomplete="current-password"></div>
-<div class="field"><label>New password</label><input type="password" name="password" required minlength="8" autocomplete="new-password"></div>
+<div class="field"><label for="pf-cur">Current password</label><input id="pf-cur" type="password" name="current" required autocomplete="current-password"></div>
+<div class="field"><label for="pf-new">New password</label><input id="pf-new" type="password" name="password" required minlength="8" autocomplete="new-password"></div>
 <button class="btn" type="submit">Change password</button></form></div>
 
 <div class="card"><h2 class="sec" style="margin-top:0">Personal access tokens</h2>
@@ -24,8 +24,8 @@
 <td style="text-align:right"><form class="inlineform" method="post"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="action" value="revoke"><input type="hidden" name="token_id" value="{{.ID}}"><button class="btn small danger" type="submit">Revoke</button></form></td></tr>{{end}}</table>{{else}}<p class="muted small">No tokens yet.</p>{{end}}
 <hr class="sep">
 <form method="post"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="action" value="token">
-<div class="field"><label>Token name</label><input type="text" name="name" placeholder="e.g. laptop" required></div>
-<div class="field"><label>Scope</label><select name="scope"><option value="write">write — push &amp; API create (90 days)</option><option value="read">read-only — clone only (90 days)</option></select></div>
-<div class="field"><label>Current password (required)</label><input type="password" name="current_password" required autocomplete="current-password"></div>
+<div class="field"><label for="pf-tokname">Token name</label><input id="pf-tokname" type="text" name="name" placeholder="e.g. laptop" required></div>
+<div class="field"><label for="pf-tokscope">Scope</label><select id="pf-tokscope" name="scope"><option value="write">write — push &amp; API create (90 days)</option><option value="read">read-only — clone only (90 days)</option></select></div>
+<div class="field"><label for="pf-tokpw">Current password (required)</label><input id="pf-tokpw" type="password" name="current_password" required autocomplete="current-password"></div>
 <button class="btn primary" type="submit">Create token</button></form></div>
 {{template "foot" .}}

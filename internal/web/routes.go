@@ -96,6 +96,8 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 			s.handleRepoTree(w, r, owner, repoName, rest)
 		case "blob":
 			s.handleRepoFile(w, r, owner, repoName, rest)
+		case "raw":
+			s.handleRepoRaw(w, r, owner, repoName, rest)
 		case "commits":
 			s.handleRepoCommits(w, r, owner, repoName, rest)
 		case "commit":

@@ -93,10 +93,14 @@ func main() {
 		_ = httpSrv.Shutdown(shCtx)
 	}()
 
+	ln, err := net.Listen("tcp", *addr)
+	if err != nil {
+		log.Fatalf("listen %s: %v", *addr, err)
+	}
 	fmt.Printf("PocketForge v%s — author Vaibhav (https://github.com/thisisforlearn)\n", version)
-	printLANHints(*addr)
-	log.Printf("listening on %s  data=%s", *addr, *dataDir)
-	if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+	printLANHints(ln.Addr().String())
+	log.Printf("listening on %s  data=%s", ln.Addr().String(), *dataDir)
+	if err := httpSrv.Serve(ln); err != nil && err != http.ErrServerClosed {
 		log.Fatalf("serve: %v", err)
 	}
 	log.Printf("stopped cleanly")

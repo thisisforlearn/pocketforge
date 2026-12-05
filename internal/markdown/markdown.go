@@ -8,9 +8,53 @@ package markdown
 
 import (
 	"html"
+	"path"
+	"regexp"
 	"strconv"
 	"strings"
 )
+
+var attrURLRe = regexp.MustCompile(`(href|src)="([^"]*)"`)
+
+// RenderBase renders like Render but rewrites schemeless relative link/image
+// URLs against the given bases (e.g. a README at /owner/repo/blob/main).
+// hrefs use linkBase, img srcs use imgBase; empty base leaves URLs relative.
+func RenderBase(src, linkBase, imgBase string) string {
+	out := Render(src)
+	if linkBase == "" && imgBase == "" {
+		return out
+	}
+	return attrURLRe.ReplaceAllStringFunc(out, func(m string) string {
+		parts := attrURLRe.FindStringSubmatch(m)
+		attr, u := parts[1], parts[2]
+		base := linkBase
+		if attr == "src" {
+			base = imgBase
+		}
+		if base == "" || !isRelativeURL(u) {
+			return m
+		}
+		// split ?query / #fragment suffix
+		suffix := ""
+		p := u
+		if i := strings.IndexAny(u, "?#"); i >= 0 {
+			p, suffix = u[:i], u[i:]
+		}
+		joined := strings.TrimSuffix(base, "/") + "/" + strings.TrimPrefix(path.Clean("/"+p), "/")
+		return attr + `="` + joined + suffix + `"`
+	})
+}
+
+func isRelativeURL(u string) bool {
+	if u == "" || strings.HasPrefix(u, "/") || strings.HasPrefix(u, "#") {
+		return false
+	}
+	lower := strings.ToLower(u)
+	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "mailto:") {
+		return false
+	}
+	return isAllowedURL(u, true)
+}
 
 // Render converts src (a safe Markdown subset) to a safe HTML string.
 func Render(src string) string {

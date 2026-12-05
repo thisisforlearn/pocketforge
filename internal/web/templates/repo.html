@@ -8,7 +8,7 @@
 <div class="card">
 <h2 style="margin-top:0">This repository is empty</h2>
 <p class="muted">Push your first commit:</p>
-<div class="codebox"><pre>git remote add origin http://{{.CloneHost}}/{{.Repo.OwnerName}}/{{.Repo.Name}}.git
+<div class="codebox"><pre>git remote add origin {{.CloneURL}}
 git branch -M main
 git push -u origin main</pre></div>
 <p class="hint">Use your PocketForge username and a personal access token (Settings → tokens) as the password. Pushes over 90 MB are split server-side into ≤40 MB parts.</p>
@@ -20,19 +20,19 @@ git push -u origin main</pre></div>
       {{range .Branches}}<option value="{{.Name}}"{{if eq .Name $.Branch}} selected{{end}}>{{.Name}}{{if .IsDefault}} (default){{end}}</option>{{end}}
     </select>
   </form>
-  <span class="small muted"><a href="/{{.Repo.OwnerName}}/{{.Repo.Name}}/commits/{{.Branch}}">⑂ {{.Branch}} history</a>{{if .LatestCommit}} · <a class="sha" href="/{{.Repo.OwnerName}}/{{.Repo.Name}}/commit/{{.LatestCommit.Sha}}">{{.LatestCommit.Short}}</a> {{.LatestCommit.Subject}}{{end}}</span>
+  <span class="small muted"><a href="/{{.Repo.OwnerName}}/{{.Repo.Name}}/commits/{{pathEscape .Branch}}">⑂ {{.Branch}} history</a>{{if .LatestCommit}} · <a class="sha" href="/{{.Repo.OwnerName}}/{{.Repo.Name}}/commit/{{.LatestCommit.Sha}}">{{.LatestCommit.Short}}</a> {{.LatestCommit.Subject}}{{end}}</span>
 </div>
 
 {{if .Subpath}}<div class="crumbs" style="margin-bottom:10px">
-<a href="/{{.Repo.OwnerName}}/{{.Repo.Name}}">{{.Repo.Name}}</a> / {{range $i,$c := .Crumbs}}{{if $i}}<span class="faint">/</span> {{end}}<a href="/{{$.Repo.OwnerName}}/{{$.Repo.Name}}/src/{{$.Branch}}/{{$c.Path}}">{{$c.Name}}</a>{{end}}
+<a href="/{{.Repo.OwnerName}}/{{.Repo.Name}}">{{.Repo.Name}}</a> / {{range $i,$c := .Crumbs}}{{if $i}}<span class="faint">/</span> {{end}}<a href="/{{$.Repo.OwnerName}}/{{$.Repo.Name}}/src/{{pathEscape $.Branch}}/{{pathEscape $c.Path}}">{{$c.Name}}</a>{{end}}
 </div>{{end}}
 
 {{if .TreeError}}<div class="errbox">{{.TreeError}}</div>{{end}}
 <div class="filewrap">
 <table class="filelist" aria-label="Files">
-{{if .Subpath}}<tr><td class="ic">↩</td><td><a href="/{{.Repo.OwnerName}}/{{.Repo.Name}}/src/{{.Branch}}{{if .ParentPath}}/{{.ParentPath}}{{end}}">..</a></td><td></td><td class="sz"></td></tr>{{end}}
+{{if .Subpath}}<tr><td class="ic">↩</td><td><a href="/{{.Repo.OwnerName}}/{{.Repo.Name}}/src/{{pathEscape .Branch}}{{if .ParentPath}}/{{pathEscape .ParentPath}}{{end}}">..</a></td><td></td><td class="sz"></td></tr>{{end}}
 {{range .Entries}}<tr><td class="ic">{{if eq .Type "tree"}}📁{{else}}📄{{end}}</td>
-<td>{{if eq .Type "tree"}}<a href="/{{$.Repo.OwnerName}}/{{$.Repo.Name}}/src/{{$.Branch}}/{{if $.Subpath}}{{$.Subpath}}/{{end}}{{.Name}}">{{.Name}}/</a>{{else}}<a href="/{{$.Repo.OwnerName}}/{{$.Repo.Name}}/blob/{{$.Branch}}/{{if $.Subpath}}{{$.Subpath}}/{{end}}{{.Name}}">{{.Name}}</a>{{end}}</td>
+<td>{{if eq .Type "tree"}}<a href="/{{$.Repo.OwnerName}}/{{$.Repo.Name}}/src/{{pathEscape $.Branch}}/{{if $.Subpath}}{{pathEscape $.Subpath}}/{{end}}{{pathEscape .Name}}">{{.Name}}/</a>{{else}}<a href="/{{$.Repo.OwnerName}}/{{$.Repo.Name}}/blob/{{pathEscape $.Branch}}/{{if $.Subpath}}{{pathEscape $.Subpath}}/{{end}}{{pathEscape .Name}}">{{.Name}}</a>{{end}}</td>
 <td class="mono small faint">{{sha7 .Sha}}</td><td class="sz">{{if ge .Size 0}}{{bytes .Size}}{{end}}</td></tr>
 {{end}}
 {{if not .Entries}}<tr><td colspan="4" class="empty">No files here.</td></tr>{{end}}
@@ -42,8 +42,8 @@ git push -u origin main</pre></div>
 <label class="small muted" style="flex-basis:100%">Clone / push URL (token auth)</label>
 <input class="mono" readonly id="cloneurl" value="{{.CloneURL}}">
 <button class="btn small" type="button" onclick="var i=document.getElementById('cloneurl');i.select();navigator.clipboard&&navigator.clipboard.writeText(i.value);this.textContent='Copied'">Copy</button>
-<a class="btn small" href="/{{.Repo.OwnerName}}/{{.Repo.Name}}/archive/{{.Branch}}.tar.gz">↓ .tar.gz</a>
-<a class="btn small" href="/{{.Repo.OwnerName}}/{{.Repo.Name}}/archive/{{.Branch}}.zip">↓ .zip</a>
+<a class="btn small" href="/{{.Repo.OwnerName}}/{{.Repo.Name}}/archive/{{pathEscape .Branch}}.tar.gz">↓ .tar.gz</a>
+<a class="btn small" href="/{{.Repo.OwnerName}}/{{.Repo.Name}}/archive/{{pathEscape .Branch}}.zip">↓ .zip</a>
 </div>
 
 {{if .ReadmeHTML}}<h2 class="sec">README</h2><div class="card md">{{.ReadmeHTML}}</div>{{end}}
