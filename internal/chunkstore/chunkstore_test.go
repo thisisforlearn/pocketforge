@@ -534,3 +534,18 @@ func TestProgressBar(t *testing.T) {
 		})
 	}
 }
+
+func TestSpoolMaxBytes(t *testing.T) {
+
+	spool, err := SpoolReader(strings.NewReader(strings.Repeat("x", 1000)), Options{ThresholdBytes: 10, PartSize: 100, MaxBytes: 100})
+
+	if err == nil {
+
+		if spool != nil {
+			_ = spool.Cleanup()
+		}
+
+		t.Fatalf("expected MaxBytes error, got spool=%+v", spool)
+
+	}
+}

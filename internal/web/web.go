@@ -50,6 +50,7 @@ type Server struct {
 	mu         sync.Mutex
 	loginTry   map[string][]time.Time
 	gitSem     chan struct{}
+	recvSem    chan struct{}
 	mergeLocks sync.Map // repoID -> *sync.Mutex
 }
 
@@ -81,6 +82,37 @@ func (s *Server) gitAcquireWait(r *http.Request) bool {
 }
 func (s *Server) gitRelease() { <-s.gitSem }
 
+// acquireForGit: clones/uploads use the general pool (2); pushes queue on
+// the general pool but may spill into one reserved receive slot so two slow
+// clones cannot permanently starve pushes. Returns the channel used (release
+// by receiving from the same channel via gitReleaseFrom).
+func (s *Server) acquireForGit(r *http.Request, isReceive bool) (chan struct{}, bool) {
+	try := func(ch chan struct{}) bool {
+		select {
+		case ch <- struct{}{}:
+			return true
+		default:
+			return false
+		}
+	}
+	if try(s.gitSem) {
+		return s.gitSem, true
+	}
+	if isReceive && try(s.recvSem) {
+		return s.recvSem, true
+	}
+	t := time.NewTimer(15 * time.Second)
+	defer t.Stop()
+	select {
+	case s.gitSem <- struct{}{}:
+		return s.gitSem, true
+	case <-t.C:
+		return nil, false
+	case <-r.Context().Done():
+		return nil, false
+	}
+}
+
 func (s *Server) repoMergeLock(repoID int64) *sync.Mutex {
 	m, _ := s.mergeLocks.LoadOrStore(repoID, &sync.Mutex{})
 	return m.(*sync.Mutex)
@@ -105,6 +137,9 @@ func New(cfg Config, st *store.Store) (*Server, error) {
 	funcs := template.FuncMap{
 		"md": func(s string) template.HTML {
 			return template.HTML(markdown.Render(s))
+		},
+		"md2": func(linkBase, imgBase, s string) template.HTML {
+			return template.HTML(markdown.RenderBase(s, linkBase, imgBase))
 		},
 		"date": func(t time.Time) string {
 			if t.IsZero() {
@@ -202,7 +237,7 @@ func New(cfg Config, st *store.Store) (*Server, error) {
 			return nil, fmt.Errorf("write secret: %w", err)
 		}
 	}
-	s := &Server{cfg: cfg, store: st, tpl: tpl, secret: secret, loginTry: map[string][]time.Time{}, gitSem: make(chan struct{}, 2)}
+	s := &Server{cfg: cfg, store: st, tpl: tpl, secret: secret, loginTry: map[string][]time.Time{}, gitSem: make(chan struct{}, 2), recvSem: make(chan struct{}, 1)}
 	// Startup sweep (age-gated >1h so a second instance sharing the data
 	// dir never loses LIVE spools/clones underneath active writers).
 	sweepOld := func(dir string, prefix string) {
@@ -221,9 +256,24 @@ func New(cfg Config, st *store.Store) (*Server, error) {
 			_ = os.RemoveAll(filepath.Join(dir, e.Name()))
 		}
 	}
-	sweepOld(cfg.DataDir, "push-")
-	sweepOld(filepath.Join(cfg.ReposDir, "tmp"), "")
+	// Async: multi-GB deletes must not block startup/serving.
+	go func() {
+		sweepOld(cfg.DataDir, "push-")
+		sweepOld(filepath.Join(cfg.ReposDir, "tmp"), "")
+	}()
 	return s, nil
+}
+
+// mdBases returns (linkBase, imgBase) for resolving relative markdown URLs
+// against a repo's default branch (blob pages for links, raw for images).
+func mdBases(repo *store.Repo) (string, string) {
+	parts := strings.Split(repo.DefaultBranch, "/")
+	for i, p := range parts {
+		parts[i] = url.PathEscape(p)
+	}
+	esc := strings.Join(parts, "/")
+	prefix := "/" + repo.OwnerName + "/" + repo.Name
+	return prefix + "/blob/" + esc, prefix + "/raw/" + esc
 }
 
 func (s *Server) BarePath(repo *store.Repo) string {
@@ -249,15 +299,35 @@ func (s *Server) Handler() http.Handler {
 
 // ---------- common helpers ----------
 
+// validSessionToken resolves duplicate pf_session cookies safely: it
+// succeeds only when every valid candidate belongs to ONE user (so a stale
+// or planted duplicate cannot brick login forever, and two different
+// valid users fail closed).
+func (s *Server) validSessionToken(r *http.Request) (string, *store.User) {
+	seen := map[string]bool{}
+	var foundTok string
+	var foundUser *store.User
+	users := map[int64]bool{}
+	for _, c := range r.Cookies() {
+		if c.Name != "pf_session" || c.Value == "" || seen[c.Value] {
+			continue
+		}
+		seen[c.Value] = true
+		if u, err := s.store.SessionUser(c.Value); err == nil {
+			users[u.ID] = true
+			if foundUser == nil {
+				foundTok, foundUser = c.Value, u
+			}
+		}
+	}
+	if len(users) == 1 {
+		return foundTok, foundUser
+	}
+	return "", nil
+}
+
 func (s *Server) currentUser(r *http.Request) *store.User {
-	tok, ok := singleCookie(r, "pf_session")
-	if !ok || tok == "" {
-		return nil
-	}
-	u, err := s.store.SessionUser(tok)
-	if err != nil {
-		return nil
-	}
+	_, u := s.validSessionToken(r)
 	return u
 }
 
@@ -313,11 +383,11 @@ func (s *Server) csrfToken(w http.ResponseWriter, r *http.Request) string {
 	// Logged-in: token is HMAC-bound to the session (rotates on login/logout,
 	// cannot be planted via a sibling-subdomain cookie). Anonymous: random
 	// double-submit cookie.
-	if tok, ok := singleCookie(r, "pf_session"); ok && tok != "" {
+	if tok, u := s.validSessionToken(r); u != nil {
 		return s.sessionCSRF(tok)
 	}
-	if c, err := r.Cookie("pf_csrf"); err == nil && c.Value != "" {
-		return c.Value
+	if tok, ok := singleCookie(r, "pf_csrf"); ok && tok != "" {
+		return tok
 	}
 	b := make([]byte, 16)
 	if _, err := rand.Read(b); err != nil {
@@ -331,10 +401,10 @@ func (s *Server) csrfToken(w http.ResponseWriter, r *http.Request) string {
 
 func (s *Server) checkCSRF(w http.ResponseWriter, r *http.Request) bool {
 	var expected string
-	if tok, ok := singleCookie(r, "pf_session"); ok && tok != "" {
+	if tok, u := s.validSessionToken(r); u != nil {
 		expected = s.sessionCSRF(tok)
-	} else if c, err := r.Cookie("pf_csrf"); err == nil && c.Value != "" {
-		expected = c.Value
+	} else if tok, ok := singleCookie(r, "pf_csrf"); ok && tok != "" {
+		expected = tok
 	}
 	if expected == "" {
 		http.Error(w, "missing CSRF token", 403)
@@ -391,7 +461,15 @@ func (s *Server) requireLogin(w http.ResponseWriter, r *http.Request) *store.Use
 }
 
 func (s *Server) form(w http.ResponseWriter, r *http.Request) {
-	_ = r.ParseMultipartForm(8 << 20)
+	// No handler uses file uploads: cap the body hard and delete any
+	// multipart temp files immediately (unauthenticated disk-fill defence).
+	// FormValue still works afterwards: parsed values live in the form map.
+	r.Body = http.MaxBytesReader(w, r.Body, 9<<20)
+	_ = r.ParseMultipartForm(1 << 20)
+	if r.MultipartForm != nil {
+		_ = r.MultipartForm.RemoveAll()
+		r.MultipartForm = nil
+	}
 	_ = r.ParseForm()
 }
 
@@ -496,6 +574,19 @@ func (s *Server) loadRepo(w http.ResponseWriter, r *http.Request, owner, name st
 	return repo, true
 }
 
+func (s *Server) rateLimitedMax(key string, max int) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+	n := 0
+	for _, t := range s.loginTry[key] {
+		if now.Sub(t) < 5*time.Minute {
+			n++
+		}
+	}
+	return n >= max
+}
+
 func (s *Server) rateLimited(key string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -517,10 +608,16 @@ func (s *Server) noteLoginTry(key string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.loginTry[key] = append(s.loginTry[key], time.Now())
-	// Opportunistic prune so rotating usernames/IPs can't grow the map forever.
+	// Opportunistic prune so rotating usernames/IPs can't grow the map
+	// forever. Bounded work per call (sampled) so the lock is never held
+	// for a full-map scan on the login hot path.
 	if len(s.loginTry) > 10000 {
 		now := time.Now()
+		deleted := 0
 		for k, ts := range s.loginTry {
+			if deleted >= 1000 {
+				break
+			}
 			alive := false
 			for _, t := range ts {
 				if now.Sub(t) < 5*time.Minute {
@@ -530,6 +627,7 @@ func (s *Server) noteLoginTry(key string) {
 			}
 			if !alive {
 				delete(s.loginTry, k)
+				deleted++
 			}
 		}
 	}

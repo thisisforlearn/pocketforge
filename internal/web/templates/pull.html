@@ -5,10 +5,10 @@
 <h1 style="font-size:1.3rem;margin:8px 0">{{.Pull.Title}}
 {{if eq .Pull.State "open"}}<span class="badge open">Open</span>{{else if eq .Pull.State "merged"}}<span class="badge merged">Merged</span>{{else}}<span class="badge closed">Closed</span>{{end}}</h1>
 <p class="muted small">@{{.Pull.Author}} wants to merge <span class="mono">{{if .Pull.SourceOwner}}{{.Pull.SourceOwner}}:{{end}}{{.Pull.SourceBranch}}</span> into <span class="mono">{{.Pull.TargetBranch}}</span> · opened {{datetime .Pull.CreatedAt}}</p>
-{{if .Pull.Body}}<div class="card md">{{.Pull.Body | md}}</div>{{end}}
+{{if .Pull.Body}}<div class="card md">{{.Pull.Body | md2 .MdBaseLink .MdBaseImg}}</div>{{end}}
 {{if eq .Pull.State "merged"}}<div class="flash">Merged {{if .Pull.MergedAt}}on {{datetime .Pull.MergedAt}}{{end}}{{if .Pull.MergeCommit}} · merge commit <a class="mono" href="/{{.Repo.OwnerName}}/{{.Repo.Name}}/commit/{{.Pull.MergeCommit}}">{{sha7 .Pull.MergeCommit}}</a>{{end}}</div>{{end}}
-{{if .HeadMissing}}<div class="errbox">⚠ The source branch or fork repository for this pull request no longer exists, so its changes can't be shown or merged. Close this pull request if the work is gone.</div>{{end}}
-{{if .TargetMissing}}<div class="errbox">⚠ The target branch <span class="mono">{{.Pull.TargetBranch}}</span> no longer exists, so this pull request can't be merged. Close it below.</div>{{end}}
+{{if and .HeadMissing (ne .Pull.State "closed")}}<div class="errbox">⚠ The source branch or fork repository for this pull request no longer exists, so its changes can't be shown or merged. Close this pull request if the work is gone.</div>{{end}}
+{{if and .TargetMissing (ne .Pull.State "closed")}}<div class="errbox">⚠ The target branch <span class="mono">{{.Pull.TargetBranch}}</span> no longer exists, so this pull request can't be merged. Close it below.</div>{{end}}
 
 {{if .DiffStat}}<h2 class="sec">Files changed</h2><div class="codebox"><pre class="diff">{{.DiffStat}}</pre></div>{{end}}
 {{if .Diff}}<h2 class="sec">Changes</h2><div class="codebox diff">{{range splitLines .Diff}}<div class="{{diffClass .}}">{{.}}</div>{{end}}</div>
@@ -22,7 +22,7 @@
 {{end}}
 
 <div id="comments">
-{{range .Comments}}<div class="comment"><div class="meta">@{{.Author}} · {{datetime .CreatedAt}}</div><div class="md">{{.Body | md}}</div></div>{{end}}
+{{range .Comments}}<div class="comment"><div class="meta">@{{.Author}} · {{datetime .CreatedAt}}</div><div class="md">{{.Body | md2 .MdBaseLink .MdBaseImg}}</div></div>{{end}}
 </div>
 {{if .User}}<div class="card"><form method="post">
 <input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="action" value="comment">

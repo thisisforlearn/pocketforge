@@ -21,8 +21,8 @@
   </div>{{end}}
   <div class="field"><label for="n">Repository name *</label><input id="n" type="text" name="name" required value="{{.NameInput}}" autocapitalize="none" placeholder="my-project"></div>
   <div class="field"><label for="d">Description</label><input id="d" type="text" name="description" value="{{.DescInput}}"></div>
-  <div class="field"><label>Visibility</label>
-    <select name="visibility">
+  <div class="field"><label for="repo-vis">Visibility</label>
+    <select id="repo-vis" name="visibility">
       <option value="public"{{if .IsFork}}{{if eq .Source.Visibility "public"}} selected{{end}}{{end}}>Public — anyone can clone</option>
       <option value="private"{{if .IsFork}}{{if eq .Source.Visibility "private"}} selected{{end}}{{end}}>Private — only collaborators</option>
     </select></div>

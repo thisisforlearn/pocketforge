@@ -290,6 +290,9 @@ func (m *multiReadCloser) Read(p []byte) (int, error) {
 		}
 		n, err := m.current.Read(p)
 		if n > 0 {
+			if err != nil && err != io.EOF {
+				return n, err // preserve non-EOF errors instead of dropping them
+			}
 			return n, nil
 		}
 		if err == io.EOF {

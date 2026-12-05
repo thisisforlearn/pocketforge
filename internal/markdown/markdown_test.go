@@ -188,6 +188,14 @@ func TestBlockquoteAndHorizontalRule(t *testing.T) {
 	mustContain(t, out, "<p>below</p>")
 }
 
+func TestRenderBaseRelativeRewrite(t *testing.T) {
+	out := RenderBase("[guide](docs/guide.md) ![img](assets/a.png) [q](?x=1) [abs](https://example.com)", "/o/r/blob/main", "/o/r/raw/main")
+	mustContain(t, out, `href="/o/r/blob/main/docs/guide.md"`)
+	mustContain(t, out, `src="/o/r/raw/main/assets/a.png"`)
+	mustContain(t, out, `href="?x=1"`)
+	mustContain(t, out, `href="https://example.com"`)
+}
+
 func TestEmptyInput(t *testing.T) {
 	if got := Render(""); got != "" {
 		t.Errorf("expected empty output, got %q", got)

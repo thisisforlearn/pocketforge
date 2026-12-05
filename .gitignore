@@ -13,3 +13,6 @@ pocketforge.exe
 Browser-images/
 *.log
 smoke-data/
+smoke-final/
+smoke-*/
+

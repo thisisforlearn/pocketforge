@@ -446,7 +446,7 @@ func (s *Store) Register(username, email, password string) (*User, error) {
 		isAdmin, canCreate = 1, 1 // first account = instance admin (you)
 	}
 	res, err := tx.Exec(`INSERT INTO users(username,email,pass_hash,is_admin,can_create_repo) VALUES(?,?,?,?,?)`,
-		username, strings.TrimSpace(email), hash, isAdmin, canCreate)
+		username, clampText(strings.TrimSpace(email), 500), hash, isAdmin, canCreate)
 	if err != nil {
 		if strings.Contains(err.Error(), "UNIQUE") {
 			return nil, ErrExists
@@ -465,6 +465,11 @@ func (s *Store) CreateUserByAdmin(username, email, password string, canCreate bo
 	hash, err := HashPassword(password)
 	if err != nil {
 		return nil, err
+	}
+	var orgClash int
+	_ = s.DB.QueryRow(`SELECT COUNT(*) FROM orgs WHERE name=? COLLATE NOCASE`, username).Scan(&orgClash)
+	if orgClash > 0 {
+		return nil, ErrExists
 	}
 	cc := 0
 	if canCreate {
@@ -623,8 +628,11 @@ func (s *Store) CreateToken(userID int64, name string) (string, error) {
 }
 
 func (s *Store) CreateTokenScope(userID int64, name, scope string) (string, error) {
-	if scope != "read" {
+	if scope == "" {
 		scope = "write"
+	}
+	if scope != "read" && scope != "write" {
+		return "", ErrValidation
 	}
 	b := make([]byte, 24)
 	if _, err := rand.Read(b); err != nil {
@@ -651,11 +659,13 @@ func (s *Store) TokenAuth(tok string) (*User, string, error) {
 		return nil, "", ErrNotFound
 	}
 	u.IsAdmin, u.CanCreateRepo, u.CreatedAt = isAdmin == 1, canCreate == 1, parseTime(created)
-	if exp != "" && parseTime(exp).Before(time.Now()) {
+	// Fail closed: legacy rows were backfilled at migration; an empty expiry
+	// or an unknown scope on any other row is treated as invalid.
+	if exp == "" || parseTime(exp).Before(time.Now()) {
 		return nil, "", ErrNotFound
 	}
-	if scope == "" {
-		scope = "write" // pre-migration tokens
+	if scope != "read" && scope != "write" {
+		return nil, "", ErrNotFound
 	}
 	_, _ = s.DB.Exec(`UPDATE tokens SET last_used=datetime('now') WHERE token_hash=? AND (last_used IS NULL OR last_used < datetime('now','-1 hour'))`, hashToken(tok))
 	return u, scope, nil
@@ -763,13 +773,22 @@ func (s *Store) RegistrationOpen() bool {
 // ---------- orgs ----------
 
 func (s *Store) CreateOrg(name string, creatorID int64) (*Org, error) {
-	name = strings.ToLower(strings.TrimSpace(name))
+	name = clampText(strings.ToLower(strings.TrimSpace(name)), 64)
+	// Check+insert in ONE tx on the single-connection pool: closes the
+	// register-vs-org-create namespace race.
+	tx, err := s.DB.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
 	var userClash int
-	_ = s.DB.QueryRow(`SELECT COUNT(*) FROM users WHERE username=? COLLATE NOCASE`, name).Scan(&userClash)
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM users WHERE username=? COLLATE NOCASE`, name).Scan(&userClash); err != nil {
+		return nil, err
+	}
 	if userClash > 0 {
 		return nil, ErrExists // shared namespace with usernames
 	}
-	res, err := s.DB.Exec(`INSERT INTO orgs(name,creator_id) VALUES(?,?)`, name, creatorID)
+	res, err := tx.Exec(`INSERT INTO orgs(name,creator_id) VALUES(?,?)`, name, creatorID)
 	if err != nil {
 		if strings.Contains(err.Error(), "UNIQUE") {
 			return nil, ErrExists
@@ -777,7 +796,12 @@ func (s *Store) CreateOrg(name string, creatorID int64) (*Org, error) {
 		return nil, err
 	}
 	id, _ := res.LastInsertId()
-	_, _ = s.DB.Exec(`INSERT INTO org_members(org_id,user_id,role) VALUES(?,?, 'admin')`, id, creatorID)
+	if _, err := tx.Exec(`INSERT INTO org_members(org_id,user_id,role) VALUES(?,?, 'admin')`, id, creatorID); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
 	return &Org{ID: id, Name: name, CreatorID: creatorID}, nil
 }
 func (s *Store) OrgByName(name string) (*Org, error) {
@@ -1327,7 +1351,7 @@ func (s *Store) SetPullMerged(id, mergedBy int64, commit string) error {
 // ---------- releases / webhooks ----------
 
 func (s *Store) CreateRelease(repoID, authorID int64, tag, name, notes string) (*Release, error) {
-	res, err := s.DB.Exec(`INSERT INTO releases(repo_id,tag,name,notes,author_id) VALUES(?,?,?,?,?)`, repoID, tag, clampText(name, 200), clampText(notes, 65536), authorID)
+	res, err := s.DB.Exec(`INSERT INTO releases(repo_id,tag,name,notes,author_id) VALUES(?,?,?,?,?)`, repoID, clampText(tag, 255), clampText(name, 200), clampText(notes, 65536), authorID)
 	if err != nil {
 		if strings.Contains(err.Error(), "UNIQUE") {
 			return nil, ErrExists
@@ -1391,6 +1415,12 @@ func (s *Store) DeleteWebhook(repoID, id int64) error {
 	_, err := s.DB.Exec(`DELETE FROM webhooks WHERE id=? AND repo_id=?`, id, repoID)
 	return err
 }
+func (s *Store) RepoCountForOrg(orgID int64) int {
+	var n int
+	_ = s.DB.QueryRow(`SELECT COUNT(*) FROM repos WHERE owner_kind='org' AND owner_id=?`, orgID).Scan(&n)
+	return n
+}
+
 func (s *Store) RepoCountForUser(userID int64) int {
 	var n int
 	_ = s.DB.QueryRow(`SELECT COUNT(*) FROM repos WHERE owner_kind='user' AND owner_id=?`, userID).Scan(&n)

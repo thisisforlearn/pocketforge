@@ -236,12 +236,14 @@ func (s *Server) handleGitHTTP(w http.ResponseWriter, r *http.Request, urlPath s
 	svc := strings.Join(parts[2:], "/")
 
 	// Uniform throttle BEFORE repo lookup (no existence oracle via 429-vs-404).
+	// Two buckets: per-account (20) and per-IP (100) — rotating usernames
+	// must not reset the budget for expensive PBKDF2 guesses.
 	if r.Header.Get("Authorization") != "" {
 		guessed := ""
 		if un, _, ok := r.BasicAuth(); ok {
 			guessed = un
 		}
-		if s.rateLimited(authKey(r, guessed)) {
+		if s.rateLimited(authKey(r, guessed)) || s.rateLimitedMax("ip|"+clientIP(r), 100) {
 			http.Error(w, "too many authentication attempts", 429)
 			return
 		}
@@ -273,6 +275,7 @@ func (s *Server) handleGitHTTP(w http.ResponseWriter, r *http.Request, urlPath s
 	user, scope, authOK := s.gitAuth(r)
 	if hasAuthHeader && user == nil {
 		s.noteLoginTry(throttleKey)
+		s.noteLoginTry("ip|" + clientIP(r))
 	}
 
 	if isReceive {
@@ -317,12 +320,17 @@ func (s *Server) handleGitHTTP(w http.ResponseWriter, r *http.Request, urlPath s
 
 	// Global git-job semaphore: protects the phone from fork/CPU bombs.
 	// Brief queue (15s) instead of instant 503 so a finishing job frees up.
-	if !s.gitAcquireWait(r) {
-		w.Header().Set("Retry-After", "5")
-		http.Error(w, "server busy, retry shortly", 503)
-		return
+	// info/refs advertisement is cheap and exempt (discovery must not starve).
+	// Pushes may spill into one reserved receive slot (see acquireForGit).
+	if svc != "info/refs" {
+		ch, ok := s.acquireForGit(r, isReceive)
+		if !ok {
+			w.Header().Set("Retry-After", "5")
+			http.Error(w, "server busy, retry shortly", 503)
+			return
+		}
+		defer func() { <-ch }()
 	}
-	defer s.gitRelease()
 
 	// dispatch by service
 	switch {
@@ -437,6 +445,13 @@ func (s *Server) handleReceivePack(w http.ResponseWriter, r *http.Request, repo 
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Minute)
 	defer cancel()
+	// Watchdog FIRST: closing the body unblocks both the RAM probe and the
+	// later spool read when the deadline expires (a trickle must not pin
+	// the handler + a semaphore slot forever).
+	go func() {
+		<-ctx.Done()
+		_ = r.Body.Close()
+	}()
 
 	// Small pushes (default <8MiB) stream straight into git: no disk spool,
 	// no 2x flash writes for the common case. Unknown-length (chunked)
@@ -479,12 +494,6 @@ func (s *Server) handleReceivePack(w http.ResponseWriter, r *http.Request, repo 
 	// If >90MB it is "split into n parts under 40MB each" (chunked=true);
 	// git still receives one logical pack via concatenated parts — the git
 	// wire protocol cannot split one pack across multiple pushes.
-	// Watchdog: closing the body unblocks a trickling spool read when the
-	// 15-minute context expires (SpoolReader itself has no context param).
-	go func() {
-		<-ctx.Done()
-		_ = r.Body.Close()
-	}()
 	spoolDirParent := s.cfg.DataDir
 	_ = os.MkdirAll(spoolDirParent, 0o755)
 	spool, err := chunkstore.SpoolReader(spoolSrc, chunkstore.Options{
@@ -504,7 +513,11 @@ func (s *Server) handleReceivePack(w http.ResponseWriter, r *http.Request, repo 
 		http.Error(w, "push failed", 413)
 		return
 	}
-	defer spool.Cleanup()
+	defer func() {
+		if err := spool.Cleanup(); err != nil {
+			log.Printf("spool cleanup failed: %v", err)
+		}
+	}()
 
 	if spool.Chunked {
 		log.Printf("push %s/%s: %d bytes split into %d parts of <=%dMB (threshold %dMB)",
@@ -627,6 +640,10 @@ func (s *Server) routeAPI(w http.ResponseWriter, r *http.Request, path string) {
 			}
 			if !s.canCreateRepoFor(u, "user", u.ID) {
 				writeJSON(w, 403, map[string]any{"error": "repo creation not authorized"})
+				return
+			}
+			if s.store.RepoCountForUser(u.ID) >= 500 {
+				writeJSON(w, 403, map[string]any{"error": "repository limit (500) reached"})
 				return
 			}
 			repo, err := s.store.CreateRepo("user", u.ID, body.Name, body.Description, body.Visibility, nil)

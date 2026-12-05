@@ -19,7 +19,7 @@
 <hr class="sep">
 <form method="post" class="rowbtns"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="action" value="collab_add">
 <label for="rs-collab" class="small muted">Collaborator username</label><input id="rs-collab" type="text" name="username" required placeholder="username" style="flex:1;min-width:140px" autocapitalize="none">
-<select name="permission" style="width:auto"><option value="read">read</option><option value="write">write (push)</option><option value="admin">admin</option></select>
+<label for="rs-perm" class="small muted">Permission</label><select id="rs-perm" name="permission" style="width:auto"><option value="read">read</option><option value="write">write (push)</option><option value="admin">admin</option></select>
 <button class="btn" type="submit">Add</button></form></div>
 
 <div class="card"><h2 class="sec" style="margin-top:0">Webhooks</h2>
@@ -28,9 +28,9 @@
 <td style="text-align:right"><form class="inlineform" method="post"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="action" value="hook_delete"><input type="hidden" name="hook_id" value="{{.ID}}"><button class="btn small danger" type="submit">Delete</button></form></td></tr>{{end}}</table>{{else}}<p class="muted small">No webhooks.</p>{{end}}
 <hr class="sep">
 <form method="post"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="action" value="hook_add">
-<div class="field"><label>Payload URL *</label><input type="url" name="url" required placeholder="https://example.com/hook"></div>
-<div class="field"><label>Secret (optional)</label><input type="text" name="secret"></div>
-<div class="field"><label>Events</label><input type="text" name="events" value="*"></div>
+<div class="field"><label for="hook-url">Payload URL *</label><input id="hook-url" type="url" name="url" required placeholder="https://example.com/hook"></div>
+<div class="field"><label for="hook-secret">Secret (optional)</label><input id="hook-secret" type="text" name="secret"></div>
+<div class="field"><label for="hook-events">Events</label><input id="hook-events" type="text" name="events" value="*"></div>
 <button class="btn" type="submit">Add webhook</button></form></div>
 
 <div class="card" style="border-color:#5a2b27"><h2 class="sec" style="margin-top:0;color:#ff8f88">Danger zone</h2>

@@ -43,13 +43,14 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		username := strings.ToLower(strings.TrimSpace(r.FormValue("username")))
 		password := r.FormValue("password")
 		key := authKey(r, username)
-		if s.rateLimited(key) {
+		if s.rateLimited(key) || s.rateLimitedMax("ip|"+clientIP(r), 100) {
 			s.render(w, r, "auth.html", map[string]any{"Title": "Sign in", "Mode": "login", "Err": "Too many attempts for this account. Wait a few minutes."})
 			return
 		}
 		u, err := s.store.Authenticate(username, password)
 		if err != nil {
 			s.noteLoginTry(key)
+			s.noteLoginTry("ip|" + clientIP(r))
 			s.render(w, r, "auth.html", map[string]any{"Title": "Sign in", "Mode": "login", "Err": "Incorrect username or password."})
 			return
 		}
@@ -74,8 +75,10 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	if !s.checkCSRF(w, r) {
 		return
 	}
-	if c, err := r.Cookie("pf_session"); err == nil {
-		_ = s.store.DeleteSession(c.Value)
+	for _, c := range r.Cookies() {
+		if c.Name == "pf_session" {
+			_ = s.store.DeleteSession(c.Value)
+		}
 	}
 	s.clearSession(w)
 	redirect(w, r, "/")
@@ -179,10 +182,7 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 			}
 			// Revoke every other session and ALL tokens: a stolen session
 			// must not survive a password change.
-			curTok := ""
-			if c, err := r.Cookie("pf_session"); err == nil {
-				curTok = c.Value
-			}
+			curTok, _ := s.validSessionToken(r)
 			_ = s.store.RevokeAllSessions(u.ID, curTok)
 			_ = s.store.RevokeAllTokens(u.ID)
 			redirect(w, r, "/settings?msg=Password+changed.+Other+sessions+and+tokens+revoked.")
@@ -240,7 +240,7 @@ func (s *Server) handleAdmin(w http.ResponseWriter, r *http.Request) {
 		act := r.FormValue("action")
 		// Step-up re-authentication for privilege-granting actions: a stolen
 		// admin session alone must not mint a persistent second admin.
-		if act == "toggle_admin" || act == "create_user" {
+		if act == "toggle_admin" || act == "create_user" || act == "toggle_create" || act == "registration" {
 			if s.rateLimited(authKey(r, u.Username)) {
 				redirect(w, r, "/admin?err=Too+many+attempts.+Wait+a+few+minutes.")
 				return
@@ -444,6 +444,18 @@ func (s *Server) handleOrgMembers(w http.ResponseWriter, r *http.Request, urlPat
 	if err != nil {
 		redirect(w, r, "/"+org.Name+"?err=User+not+found")
 		return
+	}
+	// Promoting to org admin is a privilege grant: require step-up re-auth.
+	if r.FormValue("role") == "admin" {
+		if s.rateLimited(authKey(r, u.Username)) {
+			redirect(w, r, "/"+org.Name+"?err=Too+many+attempts.+Wait+a+few+minutes.")
+			return
+		}
+		if _, err := s.store.Authenticate(u.Username, r.FormValue("admin_password")); err != nil {
+			s.noteLoginTry(authKey(r, u.Username))
+			redirect(w, r, "/"+org.Name+"?err=Your+password+is+required+to+grant+org+admin.")
+			return
+		}
 	}
 	_ = s.store.AddOrgMember(org.ID, target.ID, r.FormValue("role"))
 	redirect(w, r, "/"+org.Name+"?msg=Member+added")

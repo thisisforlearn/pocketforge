@@ -46,7 +46,7 @@ func RenderBase(src, linkBase, imgBase string) string {
 }
 
 func isRelativeURL(u string) bool {
-	if u == "" || strings.HasPrefix(u, "/") || strings.HasPrefix(u, "#") {
+	if u == "" || strings.HasPrefix(u, "/") || strings.HasPrefix(u, "#") || strings.HasPrefix(u, "?") {
 		return false
 	}
 	lower := strings.ToLower(u)

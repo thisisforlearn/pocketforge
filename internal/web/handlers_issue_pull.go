@@ -2,6 +2,7 @@ package web
 
 import (
 	"context"
+	"crypto/rand"
 	"fmt"
 	"io"
 	"log"
@@ -39,10 +40,18 @@ func (s *Server) handleExplore(w http.ResponseWriter, r *http.Request) {
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
 	data := map[string]any{"Title": "Explore", "Q": q}
 	if q == "" {
-		repos, _ := s.store.ListPublicRepos(50)
+		repos, err := s.store.ListPublicRepos(50)
+		if err != nil {
+			log.Printf("explore list failed: %v", err)
+			data["Err"] = "Could not load repositories (see server log)."
+		}
 		data["Repos"] = repos
 	} else {
-		repos, _ := s.store.SearchRepos(q, 50)
+		repos, err := s.store.SearchRepos(q, 50)
+		if err != nil {
+			log.Printf("explore search failed: %v", err)
+			data["Err"] = "Search failed (see server log)."
+		}
 		data["Repos"] = repos
 		users, _ := s.store.SearchUsers(q, 20)
 		data["Users"] = users
@@ -66,9 +75,12 @@ func (s *Server) searchCode(r *http.Request, q string) []codeHit {
 		return nil
 	}
 	defer s.gitRelease()
-	repos, _ := s.store.ListPublicRepos(20)
+	repos, _ := s.store.ListPublicRepos(10)
 	var hits []codeHit
 	u := s.currentUser(r)
+	// One overall deadline for the whole search (phone CPU protection).
+	searchCtx, searchCancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer searchCancel()
 	for _, repo := range repos {
 		if !s.store.CanRead(repo, u) {
 			continue
@@ -81,15 +93,16 @@ func (s *Server) searchCode(r *http.Request, q string) []codeHit {
 			continue
 		}
 		branch := gitops.DefaultBranch(bare)
-		ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
-		cmd := exec.CommandContext(ctx, "git", "--git-dir", bare, "grep", "-l", "-i", "-e", q, branch, "--")
-		out, err := cmd.Output()
-		cancel()
+		cmd := exec.CommandContext(searchCtx, "git", "--git-dir", bare, "grep", "-l", "-i", "-e", q, branch, "--")
+		grepOut := &cappedBuffer{max: 256 << 10}
+		cmd.Stdout = grepOut
+		err := cmd.Run()
+		out := grepOut.String()
 		if err != nil && len(out) == 0 {
 			continue
 		}
 		files := []string{}
-		for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
 			line = strings.TrimSpace(line)
 			if line == "" {
 				continue
@@ -132,7 +145,19 @@ func (s *Server) handleIssues(w http.ResponseWriter, r *http.Request, owner, nam
 			}
 			title := strings.TrimSpace(r.FormValue("title"))
 			if title == "" {
-				redirect(w, r, "/"+repo.OwnerName+"/"+repo.Name+"/issues?err=Title+required")
+				issues, _ := s.store.ListIssues(repo.ID, "open")
+				openCount, closedCount := s.store.IssueCounts(repo.ID)
+				data := s.repoViewData(repo, u)
+				data["Tab"] = "issues"
+				data["Title"] = "Issues · " + repo.OwnerName + "/" + repo.Name
+				data["Issues"] = issues
+				data["StateFilter"] = "open"
+				data["OpenCount"] = openCount
+				data["ClosedCount"] = closedCount
+				data["TitleInput"] = title
+				data["BodyInput"] = r.FormValue("body")
+				data["Err"] = "Title is required."
+				s.render(w, r, "issues.html", data)
 				return
 			}
 			issue, err := s.store.CreateIssue(repo.ID, u.ID, title, r.FormValue("body"))
@@ -160,6 +185,8 @@ func (s *Server) handleIssues(w http.ResponseWriter, r *http.Request, owner, nam
 		data["StateFilter"] = state
 		data["OpenCount"] = openCount
 		data["ClosedCount"] = closedCount
+		data["TitleInput"] = ""
+		data["BodyInput"] = ""
 		if ierr != nil {
 			data["Err"] = "Could not load issues (see server log)."
 		}
@@ -202,6 +229,8 @@ func (s *Server) handleIssues(w http.ResponseWriter, r *http.Request, owner, nam
 			if u.ID == issue.AuthorID || s.store.CanWrite(repo, u) {
 				if err := s.store.SetIssueState(issue.ID, "closed"); err != nil {
 					log.Printf("issue close failed: %v", err)
+					redirect(w, r, fmt.Sprintf("/%s/%s/issues/%d?err=Could+not+close+issue", repo.OwnerName, repo.Name, issue.Number))
+					return
 				}
 			}
 			redirect(w, r, fmt.Sprintf("/%s/%s/issues/%d", repo.OwnerName, repo.Name, issue.Number))
@@ -210,17 +239,23 @@ func (s *Server) handleIssues(w http.ResponseWriter, r *http.Request, owner, nam
 			if u.ID == issue.AuthorID || s.store.CanWrite(repo, u) {
 				if err := s.store.SetIssueState(issue.ID, "open"); err != nil {
 					log.Printf("issue reopen failed: %v", err)
+					redirect(w, r, fmt.Sprintf("/%s/%s/issues/%d?err=Could+not+reopen+issue", repo.OwnerName, repo.Name, issue.Number))
+					return
 				}
 			}
 			redirect(w, r, fmt.Sprintf("/%s/%s/issues/%d", repo.OwnerName, repo.Name, issue.Number))
 			return
 		}
 	}
-	comments, _ := s.store.ListComments("issue", issue.ID)
+	comments, cerr := s.store.ListComments("issue", issue.ID)
+	if cerr != nil {
+		log.Printf("list issue comments failed: %v", cerr)
+	}
 	data := s.repoViewData(repo, u)
 	data["Tab"] = "issues"
 	data["Title"] = fmt.Sprintf("#%d %s · %s/%s", issue.Number, issue.Title, repo.OwnerName, repo.Name)
 	data["Issue"] = issue
+	data["MdBaseLink"], data["MdBaseImg"] = mdBases(repo)
 	data["Comments"] = comments
 	data["CanModerate"] = u != nil && (u.ID == issue.AuthorID || s.store.CanWrite(repo, u))
 	s.render(w, r, "issue.html", data)
@@ -335,6 +370,10 @@ func (s *Server) handlePulls(w http.ResponseWriter, r *http.Request, owner, name
 			if sha, err := gitops.ResolveRef(bare, ref); err == nil {
 				headSha = sha
 			}
+			if pull.State == "closed" && !sameRepo {
+				// Closed PRs keep no live ref after this view (diff already extracted).
+				defer gitops.CleanupPRRefN(bare, pull.Number)
+			}
 		} else {
 			headMissing = true
 			log.Printf("PR #%d head ensure failed: %v", pull.Number, err)
@@ -344,6 +383,7 @@ func (s *Server) handlePulls(w http.ResponseWriter, r *http.Request, owner, name
 	data["Tab"] = "pulls"
 	data["Title"] = fmt.Sprintf("#%d %s · %s/%s", pull.Number, pull.Title, repo.OwnerName, repo.Name)
 	data["Pull"] = pull
+	data["MdBaseLink"], data["MdBaseImg"] = mdBases(repo)
 	data["CanWrite"] = s.store.CanWrite(repo, u)
 	data["SameRepo"] = sameRepo
 	data["HeadRef"] = headRef
@@ -376,7 +416,10 @@ func (s *Server) handlePulls(w http.ResponseWriter, r *http.Request, owner, name
 		s.handlePullAction(w, r, repo, pull, u, headRef)
 		return
 	}
-	comments, _ := s.store.ListComments("pull", pull.ID)
+	comments, cerr := s.store.ListComments("pull", pull.ID)
+	if cerr != nil {
+		log.Printf("list PR comments failed: %v", cerr)
+	}
 	data["Comments"] = comments
 	s.render(w, r, "pull.html", data)
 }
@@ -404,7 +447,11 @@ func (s *Server) handlePullAction(w http.ResponseWriter, r *http.Request, repo *
 		redirect(w, r, back+"#comments")
 	case "close":
 		if u.ID == pull.AuthorID || s.store.CanWrite(repo, u) {
-			_ = s.store.SetPullState(pull.ID, "closed")
+			if err := s.store.SetPullState(pull.ID, "closed"); err != nil {
+				log.Printf("PR close failed: %v", err)
+				redirect(w, r, back+"?err=Could+not+close+pull+request")
+				return
+			}
 			gitops.CleanupPRRefN(s.BarePath(repo), pull.Number)
 		}
 		redirect(w, r, back)
@@ -418,9 +465,14 @@ func (s *Server) handlePullAction(w http.ResponseWriter, r *http.Request, repo *
 			return
 		}
 		bare := s.BarePath(repo)
-		// Per-repo merge lock: no two merges race the same target branch.
+		// Per-repo merge lock (non-blocking): no two merges race the same
+		// target branch, and waiters fail fast instead of stacking up.
 		lock := s.repoMergeLock(repo.ID)
-		lock.Lock()
+		if !lock.TryLock() {
+			w.Header().Set("Retry-After", "10")
+			redirect(w, r, back+"?err=A+merge+is+already+in+progress+for+this+repository.+Try+again+shortly.")
+			return
+		}
 		defer lock.Unlock()
 		// Pin check: the head you reviewed must still be the head you merge.
 		// Fail closed: no pin, or an unresolvable head, means no merge.
@@ -576,10 +628,14 @@ func (s *Server) handleNewPull(w http.ResponseWriter, r *http.Request, repo *sto
 		if headRepo != nil {
 			sourceBare = s.BarePath(headRepo)
 		}
-		previewRef := "refs/pf/head"
+		// Random per-request preview ref: concurrent tabs/users never share it.
+		uid := int64(0)
 		if u != nil {
-			previewRef = fmt.Sprintf("refs/pf/preview-u%d", u.ID)
+			uid = u.ID
 		}
+		rnd := make([]byte, 4)
+		_, _ = rand.Read(rnd)
+		previewRef := fmt.Sprintf("refs/pf/preview-u%d-%x", uid, rnd)
 		if ref, err := gitops.EnsurePRRefNamed(bare, sourceBare, headBranch, sameRepo, previewRef); err == nil {
 			headRef = ref
 			if !sameRepo {
@@ -648,6 +704,12 @@ func (s *Server) handleNewPull(w http.ResponseWriter, r *http.Request, repo *sto
 		}
 		if s.store.HasOpenPull(repo.ID, headRepo.ID, headBranch, baseBranch) {
 			data["Err"] = "An open pull request already exists for these branches."
+			s.render(w, r, "newpull.html", data)
+			return
+		}
+		// Preview fetch must have succeeded — never create an unverified PR.
+		if headRef == "" {
+			data["Err"] = "Could not load the diff for these branches. Click Preview diff again."
 			s.render(w, r, "newpull.html", data)
 			return
 		}

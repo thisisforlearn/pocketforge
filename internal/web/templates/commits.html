@@ -2,7 +2,7 @@
 {{template "repohead" .}}
 {{template "repotabs" .}}
 <div class="rowbtns" style="justify-content:space-between;margin-bottom:10px">
-<form method="get" action="/{{.Repo.OwnerName}}/{{.Repo.Name}}/commits/{{.Branch}}">
+<form method="get" action="/{{.Repo.OwnerName}}/{{.Repo.Name}}/commits/{{pathEscape .Branch}}">
 <select name="branch" class="branchsel" onchange="this.form.submit()" aria-label="Branch">
 {{range .Branches}}<option value="{{.Name}}"{{if eq .Name $.Branch}} selected{{end}}>{{.Name}}</option>{{end}}
 </select></form>

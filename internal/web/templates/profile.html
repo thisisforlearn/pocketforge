@@ -8,6 +8,7 @@
 {{if .IsOrgAdmin}}<div class="card"><h2 class="sec" style="margin-top:0">Add member</h2>
 <form method="post" action="/orgs/{{.Org.Name}}/members"><input type="hidden" name="csrf" value="{{.CSRF}}">
 <div class="field"><label for="org-mem">Username</label><input id="org-mem" type="text" name="username" required autocapitalize="none"></div>
+<div class="field"><label for="org-pw">Your password (required for admin role)</label><input id="org-pw" type="password" name="admin_password" autocomplete="current-password"></div>
 <div class="field"><label for="org-role">Role</label><select id="org-role" name="role"><option value="member">member</option><option value="admin">admin</option></select></div>
 <button class="btn primary" type="submit">Add member</button></form></div>{{end}}
 {{else}}

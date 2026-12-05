@@ -9,6 +9,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -170,6 +171,13 @@ func CopyBare(src, dst string) error {
 }
 
 func DefaultBranch(bare string) string {
+	// Fast path: read the bare HEAD file (no process spawn on hot paths).
+	if data, err := os.ReadFile(filepath.Join(bare, "HEAD")); err == nil {
+		line := strings.TrimSpace(string(data))
+		if strings.HasPrefix(line, "ref: refs/heads/") {
+			return strings.TrimPrefix(line, "ref: refs/heads/")
+		}
+	}
 	out, _, err := run("", "--git-dir", bare, "symbolic-ref", "HEAD")
 	if err != nil {
 		return "main"
@@ -505,10 +513,7 @@ func (a *ArchivePipe) Close() error {
 			<-done
 		}
 		if waitErr != nil && a.errb != nil && a.errb.buf.Len() > 0 {
-			// Archive failures are logged (the download may already be
-			// partially streamed; headers were pre-verified by the handler).
-			// fmt to avoid an extra log import cycle-free local print:
-			println("git archive failed:", waitErr.Error(), strings.TrimSpace(a.errb.String()))
+			log.Printf("git pipe failed: %v %s", waitErr, strings.TrimSpace(a.errb.String()))
 		}
 	}
 	if a.cancel != nil {
@@ -520,7 +525,27 @@ func (a *ArchivePipe) Close() error {
 func Archive(bare, ref, format string) (*ArchivePipe, error) {
 	// format: zip | tar.gz
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
-	cmd := exec.CommandContext(ctx, "git", "--git-dir", bare, "archive", "--format="+format, ref)
+	cmd := exec.CommandContext(ctx, "git", "--git-dir", bare, "archive", "--format="+format, "--end-of-options", ref)
+	cmd.Env = gitEnv()
+	errb := &limitedBuffer{max: runStderrCap}
+	cmd.Stderr = errb
+	rc, err := cmd.StdoutPipe()
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	if err := cmd.Start(); err != nil {
+		cancel()
+		return nil, err
+	}
+	return &ArchivePipe{ReadCloser: rc, cmd: cmd, errb: errb, cancel: cancel}, nil
+}
+
+// ShowFilePipe streams `git show ref:path` without buffering in RAM.
+// Close terminates the process (kill after grace), like ArchivePipe.
+func ShowFilePipe(bare, ref, path string) (*ArchivePipe, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	cmd := exec.CommandContext(ctx, "git", "--git-dir", bare, "show", ref+":"+path)
 	cmd.Env = gitEnv()
 	errb := &limitedBuffer{max: runStderrCap}
 	cmd.Stderr = errb
@@ -607,15 +632,26 @@ func EnsurePRRef(targetBare, sourceBare, sourceBranch string, sameRepo bool) (st
 }
 
 func EnsurePRRefN(targetBare, sourceBare, sourceBranch string, sameRepo bool, prNumber int64) (string, error) {
+	ref := "refs/pf/head"
+	if prNumber > 0 {
+		ref = fmt.Sprintf("refs/pf/pr-%d", prNumber)
+	}
+	return ensureRefFetched(targetBare, sourceBare, sourceBranch, sameRepo, ref)
+}
+
+func ensureRefFetched(targetBare, sourceBare, sourceBranch string, sameRepo bool, ref string) (string, error) {
 	if sameRepo {
 		if _, err := HeadSha(targetBare, sourceBranch); err != nil {
 			return "", err
 		}
 		return "refs/heads/" + sourceBranch, nil
 	}
-	ref := "refs/pf/head"
-	if prNumber > 0 {
-		ref = fmt.Sprintf("refs/pf/pr-%d", prNumber)
+	// Skip the fetch when the ref already points at the source head SHA
+	// (PR views otherwise re-fetch on every page load).
+	if srcSha, err := HeadSha(sourceBare, sourceBranch); err == nil {
+		if cur, err := ResolveRef(targetBare, ref); err == nil && cur == srcSha {
+			return ref, nil
+		}
 	}
 	_, stderr, err := run("", "--git-dir", targetBare, "fetch", "--quiet", "--force", sourceBare, sourceBranch+":"+ref)
 	if err != nil {
@@ -630,17 +666,7 @@ func CleanupPRRef(targetBare string) {
 
 // EnsurePRRefNamed fetches into an explicit ref (e.g. refs/pf/preview-u<id>).
 func EnsurePRRefNamed(targetBare, sourceBare, sourceBranch string, sameRepo bool, ref string) (string, error) {
-	if sameRepo {
-		if _, err := HeadSha(targetBare, sourceBranch); err != nil {
-			return "", err
-		}
-		return "refs/heads/" + sourceBranch, nil
-	}
-	_, stderr, err := run("", "--git-dir", targetBare, "fetch", "--quiet", "--force", sourceBare, sourceBranch+":"+ref)
-	if err != nil {
-		return "", fmt.Errorf("fetch source: %s", strings.TrimSpace(stderr))
-	}
-	return ref, nil
+	return ensureRefFetched(targetBare, sourceBare, sourceBranch, sameRepo, ref)
 }
 
 func CleanupPRRefNamed(targetBare, ref string) {

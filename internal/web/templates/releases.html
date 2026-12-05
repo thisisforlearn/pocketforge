@@ -6,7 +6,7 @@
 {{range .Releases}}<div class="listrow"><div class="grow">
 <span class="mono titlelink" style="font-size:1.05rem">{{.Tag}}</span>{{if .Name}} <span class="muted">— {{.Name}}</span>{{end}}
 <div class="small faint">by @{{.Author}} · {{date .CreatedAt}}</div>
-{{if .Notes}}<div class="md small" style="margin-top:6px">{{.Notes | md}}</div>{{end}}
+{{if .Notes}}<div class="md small" style="margin-top:6px">{{.Notes | md2 .MdBaseLink .MdBaseImg}}</div>{{end}}
 <div class="rowbtns" style="margin-top:8px">
 <a class="btn small" href="/{{$.Repo.OwnerName}}/{{$.Repo.Name}}/archive/{{pathEscape .Tag}}.tar.gz">↓ Source (.tar.gz)</a>
 <a class="btn small" href="/{{$.Repo.OwnerName}}/{{$.Repo.Name}}/archive/{{pathEscape .Tag}}.zip">↓ Source (.zip)</a>
@@ -22,10 +22,10 @@
 {{if .CanWrite}}<div class="card"><h2 class="sec" style="margin-top:0">Create release</h2>
 <form method="post">
 <input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="action" value="create">
-<div class="field"><label for="rel-tag">Tag *</label><input id="rel-tag" type="text" name="tag" required placeholder="v1.0.0"></div>
-<div class="field"><label for="rel-name">Release name</label><input id="rel-name" type="text" name="name" placeholder="Optional title"></div>
-<div class="field"><label>Target branch / commit</label><input type="text" name="target" placeholder="main (default branch)"><div class="hint">Branch name or full commit SHA. A git tag is created if it does not exist.</div></div>
-<div class="field"><label for="rel-notes">Notes</label><textarea id="rel-notes" name="notes" placeholder="Markdown supported"></textarea></div>
+<div class="field"><label for="rel-tag">Tag *</label><input id="rel-tag" type="text" name="tag" required placeholder="v1.0.0" value="{{.TagInput}}"></div>
+<div class="field"><label for="rel-name">Release name</label><input id="rel-name" type="text" name="name" placeholder="Optional title" value="{{.NameInput}}"></div>
+<div class="field"><label for="rel-target">Target branch / commit</label><input id="rel-target" type="text" name="target" placeholder="main (default branch)" value="{{.TargetInput}}"><div class="hint">Branch name or full commit SHA. A git tag is created if it does not exist.</div></div>
+<div class="field"><label for="rel-notes">Notes</label><textarea id="rel-notes" name="notes" placeholder="Markdown supported">{{.NotesInput}}</textarea></div>
 <button class="btn primary" type="submit">Create release</button>
 </form></div>{{end}}
 {{template "foot" .}}
