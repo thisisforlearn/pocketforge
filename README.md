@@ -41,7 +41,12 @@ All commits credit the project author's GitHub profile: https://github.com/thisi
 Keep everything in Termux home (`~/pocketforge`). **Never** put the project or its database in `/sdcard` — the FUSE layer there is ~10× slower, wears flash, and strips executable permissions.
 
 ```sh
-# one copy-paste (from a clone/copy of this repo in ~/)
+# one copy-paste — works on a fresh phone with nothing downloaded yet:
+# clone from GitHub, automatically falling back to the GitLab mirror.
+command -v git >/dev/null 2>&1 || pkg install -y git
+rm -rf ~/pocketforge
+git clone https://github.com/thisisforlearn/pocketforge.git ~/pocketforge \
+  || { rm -rf ~/pocketforge; git clone https://gitlab.com/neko-meow/pocketforge.git ~/pocketforge; }
 cd ~/pocketforge
 sh install.sh
 ```
@@ -82,6 +87,10 @@ Both commands come from one generic launcher (`scripts/selfhost-launch.sh`, inst
 Needs: Go ≥ 1.22 and `git` on PATH (PocketForge shells out to native `git` — see *How git works*).
 
 ```powershell
+# clone first (GitHub primary, GitLab backup), then build + run:
+git clone https://github.com/thisisforlearn/pocketforge.git pocketforge
+if (-not (Test-Path pocketforge)) { git clone https://gitlab.com/neko-meow/pocketforge.git pocketforge }
+Set-Location pocketforge
 go mod tidy
 go build -trimpath -ldflags="-s -w" -o pocketforge .
 .\pocketforge.exe -addr :8080 -data ./data
