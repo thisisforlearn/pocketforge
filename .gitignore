@@ -11,6 +11,7 @@ pocketforge
 pocketforge.exe
 *.exe
 Browser-images/
+.hallmark/
 *.log
 smoke-data/
 smoke-final/

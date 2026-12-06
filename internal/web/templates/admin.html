@@ -1,27 +1,29 @@
 {{template "head" .}}
-<h1 style="font-size:1.35rem">Admin panel</h1>
-<div class="card"><h2 class="sec" style="margin-top:0">Instance</h2>
+<h1 style="font-size:var(--text-xl)">Admin panel</h1>
+<div class="panel" style="margin-top:16px"><h2 style="font-size:var(--text-lg);margin-top:0">Instance</h2>
 <div class="kv">
-<span class="muted">Registration</span><span>{{if .RegistrationOpen}}open{{else}}closed{{end}}
-<form class="inlineform" method="post"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="action" value="registration"><input type="password" name="admin_password" required placeholder="your password" autocomplete="current-password" aria-label="Your admin password" style="width:150px;display:inline-block;min-height:36px"><button class="btn small" type="submit">{{if .RegistrationOpen}}Close{{else}}Open{{end}} registration</button></form></span>
+<span class="muted">Registration</span><span class="rowbtns">{{if .RegistrationOpen}}<span class="chip pub">open</span>{{else}}<span class="chip">closed</span>{{end}}
+<form class="inlineform rowbtns" method="post"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="action" value="registration"><input type="password" name="admin_password" required placeholder="your password" autocomplete="current-password" aria-label="Your admin password" style="width:160px;min-height:36px"><button class="btn small" type="submit">{{if .RegistrationOpen}}Close{{else}}Open{{end}} registration</button></form></span>
 </div></div>
 
-<div class="card"><h2 class="sec" style="margin-top:0">Users</h2>
-<table class="simple"><tr><th>User</th><th>Repo creation</th><th>Admin</th><th></th></tr>
-{{range .Users}}<tr><td>@{{.Username}}<div class="small faint">{{.Email}}</div></td>
-<td>{{if .CanCreateRepo}}✅{{else}}—{{end}} <form class="inlineform" method="post"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="action" value="toggle_create"><input type="hidden" name="user_id" value="{{.ID}}"><input type="password" name="admin_password" required placeholder="your password" autocomplete="current-password" aria-label="Your admin password" style="width:130px;display:inline-block;min-height:36px"><button class="btn small" type="submit">{{if .CanCreateRepo}}Revoke{{else}}Authorize{{end}}</button></form></td>
-<td>{{if .IsAdmin}}admin{{else}}—{{end}} <form class="inlineform" method="post"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="action" value="toggle_admin"><input type="hidden" name="user_id" value="{{.ID}}"><input type="password" name="admin_password" required placeholder="your password" autocomplete="current-password" aria-label="Your admin password" style="width:130px;display:inline-block;min-height:36px"><button class="btn small" type="submit">{{if .IsAdmin}}Demote{{else}}Promote{{end}}</button></form></td>
-<td class="small faint">{{date .CreatedAt}}</td></tr>{{end}}
-</table>
-<p class="hint">Authorizing = “this person may create original repositories”. Everyone may fork public projects regardless.</p>
+<div class="panel" style="margin-top:16px"><h2 style="font-size:var(--text-lg);margin-top:0">Users</h2>
+<div class="tablewrap"><table class="simple"><tr><th>User</th><th>Repo creation</th><th>Admin</th><th>Joined</th></tr>
+{{range .Users}}<tr><td>@{{.Username}}<div class="small muted">{{.Email}}</div></td>
+<td>{{if .CanCreateRepo}}<span class="chip pub">allowed</span>{{else}}<span class="chip">no</span>{{end}} <form class="inlineform rowbtns" method="post"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="action" value="toggle_create"><input type="hidden" name="user_id" value="{{.ID}}"><input type="password" name="admin_password" required placeholder="your password" autocomplete="current-password" aria-label="Your admin password" style="width:140px;min-height:36px"><button class="btn small" type="submit">{{if .CanCreateRepo}}Revoke{{else}}Authorize{{end}}</button></form></td>
+<td>{{if .IsAdmin}}<span class="chip amber">admin</span>{{else}}<span class="chip">no</span>{{end}} <form class="inlineform rowbtns" method="post"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="action" value="toggle_admin"><input type="hidden" name="user_id" value="{{.ID}}"><input type="password" name="admin_password" required placeholder="your password" autocomplete="current-password" aria-label="Your admin password" style="width:140px;min-height:36px"><button class="btn small" type="submit">{{if .IsAdmin}}Demote{{else}}Promote{{end}}</button></form></td>
+<td class="small muted">{{date .CreatedAt}}</td></tr>{{end}}
+</table></div>
+<p class="hint">Authorizing means this person may create original repositories. Everyone may fork public projects regardless.</p>
 </div>
 
-<div class="card"><h2 class="sec" style="margin-top:0">Create user</h2>
+<div class="panel" style="margin-top:16px"><h2 style="font-size:var(--text-lg);margin-top:0">Create user</h2>
 <form method="post"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="action" value="create_user">
+<div class="grid2">
 <div class="field"><label for="au-user">Username</label><input id="au-user" type="text" name="username" required autocapitalize="none"></div>
 <div class="field"><label for="au-email">Email</label><input id="au-email" type="email" name="email"></div>
 <div class="field"><label for="au-pw">Temporary password</label><input id="au-pw" type="password" name="password" required minlength="8" autocomplete="new-password"></div>
-<div class="field"><label><input type="checkbox" name="can_create" value="1" style="width:auto;min-height:auto"> Authorize repo creation</label></div>
 <div class="field"><label for="au-adminpw">Your admin password (required)</label><input id="au-adminpw" type="password" name="admin_password" required autocomplete="current-password"></div>
+</div>
+<div class="field"><label style="display:flex;gap:8px;align-items:center"><input type="checkbox" name="can_create" value="1" style="width:auto;min-height:auto"> Authorize repo creation</label></div>
 <button class="btn primary" type="submit">Create user</button></form></div>
 {{template "foot" .}}

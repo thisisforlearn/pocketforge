@@ -1,41 +1,43 @@
 {{template "head" .}}
 {{template "repohead" .}}
 {{template "repotabs" .}}
-<h1 style="font-size:1.3rem">Repository settings</h1>
+<h1 style="font-size:var(--text-xl)">Repository settings</h1>
 
-<div class="card"><h2 class="sec" style="margin-top:0">General</h2>
+<div class="panel" style="margin-top:16px"><h2 style="font-size:var(--text-lg);margin-top:0">General</h2>
 <form method="post"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="action" value="general">
 <div class="field"><label for="rs-desc">Description</label><input id="rs-desc" type="text" name="description" value="{{.Repo.Description}}"></div>
+<div class="grid2">
 <div class="field"><label for="rs-vis">Visibility</label><select id="rs-vis" name="visibility">
 <option value="public"{{if eq .Repo.Visibility "public"}} selected{{end}}>Public</option>
 <option value="private"{{if eq .Repo.Visibility "private"}} selected{{end}}>Private</option></select></div>
 <div class="field"><label for="defbranch">Default branch</label>
-<select id="defbranch" name="default_branch">{{range .Branches}}<option value="{{.Name}}"{{if eq .Name $.Repo.DefaultBranch}} selected{{end}}>{{.Name}}</option>{{end}}</select></div>
+<select id="defbranch" name="default_branch">{{range .Branches}}<option value="{{.Name}}"{{if eq .Name $.Repo.DefaultBranch}} selected{{end}}>{{.Name}}</option>{{end}}</select></div></div>
 <button class="btn primary" type="submit">Save changes</button></form></div>
 
-<div class="card"><h2 class="sec" style="margin-top:0">Collaborators</h2>
-{{if .Collaborators}}<table class="simple">{{range $i,$c := .Collaborators}}<tr><td><a href="/{{$c.Username}}">@{{$c.Username}}</a></td><td><span class="badge">{{index $.CollabPerms $i}}</span></td>
-<td style="text-align:right"><form class="inlineform" method="post"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="action" value="collab_remove"><input type="hidden" name="user_id" value="{{$c.ID}}"><button class="btn small danger" type="submit">Remove</button></form></td></tr>{{end}}</table>{{else}}<p class="muted small">No collaborators yet.</p>{{end}}
-<hr class="sep">
-<form method="post" class="rowbtns"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="action" value="collab_add">
-<label for="rs-collab" class="small muted">Collaborator username</label><input id="rs-collab" type="text" name="username" required placeholder="username" style="flex:1;min-width:140px" autocapitalize="none">
-<label for="rs-perm" class="small muted">Permission</label><select id="rs-perm" name="permission" style="width:auto"><option value="read">read</option><option value="write">write (push)</option><option value="admin">admin</option></select>
-<button class="btn" type="submit">Add</button></form></div>
+<div class="panel" style="margin-top:16px"><h2 style="font-size:var(--text-lg);margin-top:0">Collaborators</h2>
+{{if .Collaborators}}<div class="tablewrap"><table class="simple">{{range $i,$c := .Collaborators}}<tr><td><a href="/{{$c.Username}}">@{{$c.Username}}</a></td><td><span class="chip">{{index $.CollabPerms $i}}</span></td>
+<td style="text-align:right"><form class="inlineform" method="post"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="action" value="collab_remove"><input type="hidden" name="user_id" value="{{$c.ID}}"><button class="btn small danger" type="submit">Remove</button></form></td></tr>{{end}}</table></div>{{else}}<p class="muted small">No collaborators yet.</p>{{end}}
+<hr>
+<form method="post"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="action" value="collab_add">
+<div class="grid2">
+<div class="field"><label for="rs-collab">Collaborator username</label><input id="rs-collab" type="text" name="username" required placeholder="username" autocapitalize="none"></div>
+<div class="field"><label for="rs-perm">Permission</label><select id="rs-perm" name="permission"><option value="read">read</option><option value="write">write (push)</option><option value="admin">admin</option></select></div></div>
+<button class="btn" type="submit">Add collaborator</button></form></div>
 
-<div class="card"><h2 class="sec" style="margin-top:0">Webhooks</h2>
+<div class="panel" style="margin-top:16px"><h2 style="font-size:var(--text-lg);margin-top:0">Webhooks</h2>
 <p class="small muted">Events: <span class="mono">push, pull_request, issues, release, fork</span> (comma-separated, or <span class="mono">*</span> for all). Requests are POST JSON with header <span class="mono">X-PocketForge-Event</span> and optional <span class="mono">X-Hub-Signature-256</span>.</p>
-{{if .Webhooks}}<table class="simple">{{range .Webhooks}}<tr><td class="mono small" style="word-break:break-all">{{.URL}}</td><td><span class="badge">{{.Events}}</span></td>
-<td style="text-align:right"><form class="inlineform" method="post"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="action" value="hook_delete"><input type="hidden" name="hook_id" value="{{.ID}}"><button class="btn small danger" type="submit">Delete</button></form></td></tr>{{end}}</table>{{else}}<p class="muted small">No webhooks.</p>{{end}}
-<hr class="sep">
+{{if .Webhooks}}<div class="tablewrap"><table class="simple">{{range .Webhooks}}<tr><td class="mono small" style="word-break:break-all">{{.URL}}</td><td><span class="chip">{{.Events}}</span></td>
+<td style="text-align:right"><form class="inlineform" method="post"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="action" value="hook_delete"><input type="hidden" name="hook_id" value="{{.ID}}"><button class="btn small danger" type="submit">Delete</button></form></td></tr>{{end}}</table></div>{{else}}<p class="muted small">No webhooks.</p>{{end}}
+<hr>
 <form method="post"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="action" value="hook_add">
-<div class="field"><label for="hook-url">Payload URL *</label><input id="hook-url" type="url" name="url" required placeholder="https://example.com/hook"></div>
+<div class="field"><label for="hook-url">Payload URL</label><input id="hook-url" type="url" name="url" required placeholder="https://example.com/hook"></div>
 <div class="field"><label for="hook-secret">Secret (optional)</label><input id="hook-secret" type="text" name="secret"></div>
 <div class="field"><label for="hook-events">Events</label><input id="hook-events" type="text" name="events" value="*"></div>
 <button class="btn" type="submit">Add webhook</button></form></div>
 
-<div class="card" style="border-color:#5a2b27"><h2 class="sec" style="margin-top:0;color:#ff8f88">Danger zone</h2>
+<div class="panel" style="margin-top:16px;border-color:var(--bad)"><h2 style="font-size:var(--text-lg);margin-top:0;color:var(--bad)">Danger zone</h2>
 <p class="small muted">Delete this repository and all its issues, pull requests and history. This cannot be undone. Type <span class="mono">{{.Repo.Name}}</span> to confirm.</p>
 <form method="post" onsubmit="return confirm('Permanently delete this repository?')"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="action" value="delete">
-<div class="field"><label for="confirmdel">Type the repository name to confirm deletion</label><input id="confirmdel" type="text" name="confirm" placeholder="{{.Repo.Name}}" required autocapitalize="none"></div>
+<div class="field"><label for="confirmdel">Repository name</label><input id="confirmdel" type="text" name="confirm" placeholder="{{.Repo.Name}}" required autocapitalize="none"></div>
 <button class="btn danger" type="submit">Delete repository</button></form></div>
 {{template "foot" .}}

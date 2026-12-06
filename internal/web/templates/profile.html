@@ -1,29 +1,30 @@
 {{template "head" .}}
 {{if .IsOrg}}
 <div class="repohead"><span class="avatar">{{initial .Org.Name}}</span>
-<div><h1 style="margin:0;font-size:1.3rem">@{{.Org.Name}}</h1><div class="muted small">Organization</div></div></div>
-{{if .Members}}<h2 class="sec">Members</h2><div class="card" style="padding:4px 14px">
-{{range $i, $m := .Members}}<div class="listrow"><span class="avatar">{{initial $m.Username}}</span><div class="grow"><a href="/{{$m.Username}}">@{{$m.Username}}</a> <span class="badge">{{index $.Roles $i}}</span></div></div>{{end}}
-</div>{{end}}
-{{if .IsOrgAdmin}}<div class="card"><h2 class="sec" style="margin-top:0">Add member</h2>
+<div class="grow"><h1>@{{.Org.Name}}</h1><div class="meta"><span>Organization</span></div></div></div>
+{{if .Members}}<h2 class="sec">Members</h2><div class="panel flush"><div class="list">
+{{range $i, $m := .Members}}<div class="listrow"><span class="avatar">{{initial $m.Username}}</span><div class="grow"><a href="/{{$m.Username}}">@{{$m.Username}}</a> <span class="chip">{{index $.Roles $i}}</span></div></div>{{end}}
+</div></div>{{end}}
+{{if .IsOrgAdmin}}<div class="panel" style="margin-top:24px"><h2 style="font-size:var(--text-lg);margin-top:0">Add member</h2>
 <form method="post" action="/orgs/{{.Org.Name}}/members"><input type="hidden" name="csrf" value="{{.CSRF}}">
 <div class="field"><label for="org-mem">Username</label><input id="org-mem" type="text" name="username" required autocapitalize="none"></div>
-<div class="field"><label for="org-pw">Your password (required for admin role)</label><input id="org-pw" type="password" name="admin_password" autocomplete="current-password"></div>
 <div class="field"><label for="org-role">Role</label><select id="org-role" name="role"><option value="member">member</option><option value="admin">admin</option></select></div>
+<div class="field"><label for="org-pw">Your password (required for admin role)</label><input id="org-pw" type="password" name="admin_password" autocomplete="current-password"></div>
 <button class="btn primary" type="submit">Add member</button></form></div>{{end}}
 {{else}}
 <div class="repohead"><span class="avatar">{{initial .ProfileUser.Username}}</span>
-<div><h1 style="margin:0;font-size:1.3rem">@{{.ProfileUser.Username}}{{if .ProfileUser.DisplayName}} <span class="muted small">· {{.ProfileUser.DisplayName}}</span>{{end}}</h1>
+<div class="grow"><h1>@{{.ProfileUser.Username}}</h1>
 {{if .ProfileUser.Bio}}<div class="muted">{{.ProfileUser.Bio}}</div>{{end}}
-<div class="small faint">Joined {{date .ProfileUser.CreatedAt}}{{if .ProfileUser.IsAdmin}} · admin{{end}}</div></div></div>
+<div class="meta">{{if .ProfileUser.DisplayName}}<span>{{.ProfileUser.DisplayName}}</span>{{end}}<span>Joined {{date .ProfileUser.CreatedAt}}</span>{{if .ProfileUser.IsAdmin}}<span class="chip amber">admin</span>{{end}}</div></div></div>
 {{end}}
 <h2 class="sec">Repositories</h2>
-{{if .Repos}}<div class="card" style="padding:4px 14px">
-{{range .Repos}}<div class="listrow"><div class="grow"><a class="titlelink" href="/{{.OwnerName}}/{{.Name}}">{{.Name}}</a>
-{{if eq .Visibility "private"}}<span class="badge pri">Private</span>{{else}}<span class="badge pub">Public</span>{{end}}
-<div class="small muted">{{.Description}} · ★ {{.StarCount}} · ⑂ {{.ForkCount}}</div></div></div>{{end}}
-</div>{{else}}<div class="card empty">No repositories.</div>{{end}}
-{{if .Starred}}<h2 class="sec">Starred</h2><div class="card" style="padding:4px 14px">
-{{range .Starred}}<div class="listrow"><div class="grow"><a class="titlelink" href="/{{.OwnerName}}/{{.Name}}">{{.OwnerName}}/{{.Name}}</a><div class="small muted">{{.Description}}</div></div></div>{{end}}
-</div>{{end}}
+{{if .Repos}}<div class="panel flush"><div class="list">
+{{range .Repos}}<div class="listrow"><div class="grow"><div><a class="titlelink" href="/{{.OwnerName}}/{{.Name}}">{{.Name}}</a>
+{{if eq .Visibility "private"}}<span class="chip pri">private</span>{{else}}<span class="chip pub">public</span>{{end}}</div>
+{{if .Description}}<div class="small muted">{{.Description}}</div>{{end}}
+<div class="meta"><span>{{.StarCount}} stars</span><span>{{.ForkCount}} forks</span></div></div></div>{{end}}
+</div></div>{{else}}<div class="panel empty"><div class="empty-title">No repositories</div></div>{{end}}
+{{if .Starred}}<h2 class="sec">Starred</h2><div class="panel flush"><div class="list">
+{{range .Starred}}<div class="listrow"><div class="grow"><a class="titlelink" href="/{{.OwnerName}}/{{.Name}}">{{.OwnerName}}/{{.Name}}</a>{{if .Description}}<div class="small muted">{{.Description}}</div>{{end}}</div></div>{{end}}
+</div></div>{{end}}
 {{template "foot" .}}

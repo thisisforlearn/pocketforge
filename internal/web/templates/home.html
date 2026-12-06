@@ -1,39 +1,41 @@
 {{template "head" .}}
 {{if .User}}
 <div class="hero"><h1>Your forge<span class="dot">.</span></h1>
-<p class="muted">Welcome back, @{{.User.Username}}.{{if .User.IsAdmin}} You are the instance admin.{{end}}</p>
-<div class="rowbtns" style="margin-top:10px">
-  {{if or .User.IsAdmin .User.CanCreateRepo}}<a class="btn primary" href="/new">+ New repository</a>{{end}}
+<p>Welcome back, @{{.User.Username}}.{{if .User.IsAdmin}} You are the instance admin.{{end}}</p>
+<div class="rowbtns" style="margin-top:16px">
+  {{if or .User.IsAdmin .User.CanCreateRepo}}<a class="btn primary" href="/new">New repository</a>{{end}}
   <a class="btn" href="/explore">Explore</a>
   <a class="btn" href="/orgs/new">New organization</a>
 </div></div>
 
 {{if .MyRepos}}<h2 class="sec">Your repositories</h2>
-<div class="card" style="padding:4px 14px">
+<div class="panel flush"><div class="list">
 {{range .MyRepos}}<div class="listrow"><span class="avatar">{{initial .OwnerName}}</span>
-<div class="grow"><a class="titlelink" href="/{{.OwnerName}}/{{.Name}}">{{.OwnerName}}/{{.Name}}</a>
-{{if eq .Visibility "private"}}<span class="badge pri">Private</span>{{else}}<span class="badge pub">Public</span>{{end}}
-<div class="small muted">{{.Description}} · ★ {{.StarCount}} · ⑂ {{.ForkCount}} · updated {{date .UpdatedAt}}</div></div></div>
-{{end}}</div>{{end}}
+<div class="grow"><div><a class="titlelink" href="/{{.OwnerName}}/{{.Name}}">{{.OwnerName}}/{{.Name}}</a>
+{{if eq .Visibility "private"}}<span class="chip pri">private</span>{{else}}<span class="chip pub">public</span>{{end}}</div>
+{{if .Description}}<div class="small muted">{{.Description}}</div>{{end}}
+<div class="meta"><span>{{.StarCount}} stars</span><span>{{.ForkCount}} forks</span><span>Updated {{date .UpdatedAt}}</span></div></div></div>
+{{end}}</div></div>{{end}}
 
 {{if .StarredRepos}}<h2 class="sec">Starred</h2>
-<div class="card" style="padding:4px 14px">
+<div class="panel flush"><div class="list">
 {{range .StarredRepos}}<div class="listrow"><div class="grow"><a class="titlelink" href="/{{.OwnerName}}/{{.Name}}">{{.OwnerName}}/{{.Name}}</a>
-<div class="small muted">{{.Description}}</div></div></div>{{end}}
-</div>{{end}}
+{{if .Description}}<div class="small muted">{{.Description}}</div>{{end}}</div></div>{{end}}
+</div></div>{{end}}
 
 {{else}}
 <div class="hero"><h1>GitHub, small enough<br>for your <span class="dot">pocket</span>.</h1>
-<p class="muted" style="max-width:560px">PocketForge is a self-hosted Git clone that runs happily in Termux on a phone — real <span class="mono">git clone / push / pull</span>, forks, issues, pull requests and releases, in a few dozen megabytes of RAM.</p>
-<div class="rowbtns" style="margin-top:14px"><a class="btn primary" href="/register">Create your account</a><a class="btn" href="/explore">Explore public repos</a></div>
-<p class="small faint" style="margin-top:12px">{{.UserCount}} users · {{.RepoCount}} repositories · first registered account becomes admin</p>
+<p style="max-width:560px">PocketForge is a self-hosted Git clone that runs happily in Termux on a phone: real <span class="mono">git clone</span>, <span class="mono">push</span> and <span class="mono">pull</span>, forks, issues, pull requests and releases, in a few dozen megabytes of RAM.</p>
+<div class="rowbtns" style="margin-top:16px"><a class="btn primary" href="/register">Create your account</a><a class="btn" href="/explore">Explore public repos</a></div>
+<div class="meta" style="margin-top:16px"><span>{{.UserCount}} users</span><span>{{.RepoCount}} repositories</span><span>The first registered account becomes admin</span></div>
 </div>
 {{end}}
 
 {{if .RecentRepos}}<h2 class="sec">Recently updated public repositories</h2>
-<div class="card" style="padding:4px 14px">
+<div class="panel flush"><div class="list">
 {{range .RecentRepos}}<div class="listrow"><span class="avatar">{{initial .OwnerName}}</span>
-<div class="grow"><a class="titlelink" href="/{{.OwnerName}}/{{.Name}}">{{.OwnerName}}/{{.Name}}</a> <span class="badge pub">Public</span>
-<div class="small muted">{{.Description}} · ★ {{.StarCount}} · ⑂ {{.ForkCount}} · {{date .UpdatedAt}}</div></div></div>
-{{end}}</div>{{end}}
+<div class="grow"><div><a class="titlelink" href="/{{.OwnerName}}/{{.Name}}">{{.OwnerName}}/{{.Name}}</a> <span class="chip pub">public</span></div>
+{{if .Description}}<div class="small muted">{{.Description}}</div>{{end}}
+<div class="meta"><span>{{.StarCount}} stars</span><span>{{.ForkCount}} forks</span><span>Updated {{date .UpdatedAt}}</span></div></div></div>
+{{end}}</div></div>{{end}}
 {{template "foot" .}}

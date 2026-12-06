@@ -128,7 +128,7 @@ A single `git push` is one pack on the wire — the git protocol cannot split on
 
 ### UI: server-rendered, mobile-first, no slop
 
-- Go `html/template` SSR + one hand-written CSS file (system fonts, solid zinc/ember palette, no gradients, no JS framework, no webfonts). Everything (CSS included) is embedded in the binary — one file to copy to the phone.
+- Go `html/template` SSR + one hand-written CSS file (system fonts, Console-style graphite palette with amber for people/actions and cool blue for git objects, no gradients, no JS framework, no webfonts). Everything (CSS included) is embedded in the binary — one file to copy to the phone.
 - 44 px touch targets, sticky top bar, bottom safe-area padding, works in a phone browser over LAN/Tailscale.
 - Light, hand-rolled safe Markdown (all HTML escaped first; link allowlist) for READMEs/issues/PRs.
 

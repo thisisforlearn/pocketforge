@@ -1,23 +1,26 @@
 {{template "head" .}}
-<h1 style="font-size:1.4rem">Explore</h1>
-<form method="get" action="/explore" class="rowbtns" style="margin-bottom:16px">
-  <input type="text" name="q" value="{{.Q}}" placeholder="Search repositories, users, code…" style="flex:1;min-width:180px" aria-label="Search">
+<h1 style="font-size:var(--text-xl)">Explore</h1>
+<form method="get" action="/explore" class="rowbtns" style="margin-bottom:24px">
+  <input type="search" name="q" value="{{.Q}}" placeholder="Search repositories, users, code" style="flex:1;min-width:180px" aria-label="Search">
   <button class="btn primary" type="submit">Search</button>
 </form>
 {{if .Q}}
   {{if .Users}}<h2 class="sec">Users</h2>
+  <div class="panel flush"><div class="list">
   {{range .Users}}<div class="listrow"><span class="avatar">{{initial .Username}}</span><div class="grow"><a class="titlelink" href="/{{.Username}}">@{{.Username}}</a> {{if .DisplayName}}<span class="muted small">{{.DisplayName}}</span>{{end}}</div></div>{{end}}
+  </div></div>
   {{end}}
   {{if .CodeResults}}<h2 class="sec">Code results</h2>
-  {{range .CodeResults}}{{$repo := .Repo}}{{$br := .Branch}}<div class="card"><a class="titlelink" href="/{{$repo.OwnerName}}/{{$repo.Name}}">{{$repo.OwnerName}}/{{$repo.Name}}</a>
-  <div class="small mono" style="margin-top:6px">{{range .Files}}<div><a href="/{{$repo.OwnerName}}/{{$repo.Name}}/blob/{{pathEscape $br}}/{{pathEscape .}}">{{.}}</a></div>{{end}}</div></div>{{end}}
+  {{range .CodeResults}}{{$repo := .Repo}}{{$br := .Branch}}<div class="panel" style="margin-bottom:12px"><a class="titlelink" href="/{{$repo.OwnerName}}/{{$repo.Name}}">{{$repo.OwnerName}}/{{$repo.Name}}</a>
+  <div class="mono small" style="margin-top:8px">{{range .Files}}<div><a href="/{{$repo.OwnerName}}/{{$repo.Name}}/blob/{{pathEscape $br}}/{{pathEscape .}}">{{.}}</a></div>{{end}}</div></div>{{end}}
   {{end}}
 {{end}}
 <h2 class="sec">{{if .Q}}Repositories matching “{{.Q}}”{{else}}Public repositories{{end}}</h2>
-{{if .Repos}}<div class="card" style="padding:4px 14px">
+{{if .Repos}}<div class="panel flush"><div class="list">
 {{range .Repos}}<div class="listrow"><span class="avatar">{{initial .OwnerName}}</span>
-<div class="grow"><a class="titlelink" href="/{{.OwnerName}}/{{.Name}}">{{.OwnerName}}/{{.Name}}</a> <span class="badge pub">Public</span>
-<div class="small muted">{{.Description}} · ★ {{.StarCount}} · ⑂ {{.ForkCount}} · {{date .UpdatedAt}}</div></div></div>
-{{end}}</div>
-{{else}}<div class="card empty">No repositories found.</div>{{end}}
+<div class="grow"><div><a class="titlelink" href="/{{.OwnerName}}/{{.Name}}">{{.OwnerName}}/{{.Name}}</a> <span class="chip pub">public</span></div>
+{{if .Description}}<div class="small muted">{{.Description}}</div>{{end}}
+<div class="meta"><span>{{.StarCount}} stars</span><span>{{.ForkCount}} forks</span><span>Updated {{date .UpdatedAt}}</span></div></div></div>
+{{end}}</div></div>
+{{else}}<div class="panel empty"><div class="empty-title">No repositories found</div>Try another search.</div>{{end}}
 {{template "foot" .}}

@@ -1,21 +1,22 @@
 {{template "head" .}}
 {{template "repohead" .}}
 {{template "repotabs" .}}
-<div class="small muted"><a href="/{{.Repo.OwnerName}}/{{.Repo.Name}}/issues">← Issues</a> · #{{.Issue.Number}}</div>
-<h1 style="font-size:1.3rem;margin:8px 0">{{.Issue.Title}}
-{{if eq .Issue.State "open"}}<span class="badge open">Open</span>{{else}}<span class="badge closed">Closed</span>{{end}}</h1>
-<div class="card md"><div class="small muted" style="margin-bottom:8px">@{{.Issue.Author}} opened {{datetime .Issue.CreatedAt}}</div>
+<div class="small muted"><a href="/{{.Repo.OwnerName}}/{{.Repo.Name}}/issues">Issues</a> <span class="faint">/</span> #{{.Issue.Number}}</div>
+<h1 style="font-size:var(--text-xl);margin:8px 0">{{.Issue.Title}}
+{{if eq .Issue.State "open"}}<span class="chip open">open</span>{{else}}<span class="chip closed">closed</span>{{end}}</h1>
+<div class="meta" style="margin-bottom:16px"><span>@{{.Issue.Author}}</span><span>Opened {{datetime .Issue.CreatedAt}}</span></div>
+<div class="panel md" style="margin-bottom:16px">
 {{if .Issue.Body}}{{.Issue.Body | md2 .MdBaseLink .MdBaseImg}}{{else}}<span class="faint">No description.</span>{{end}}</div>
 
-{{if .CanModerate}}<div class="rowbtns" style="margin-bottom:14px">
+{{if .CanModerate}}<div class="rowbtns" style="margin-bottom:16px">
 {{if eq .Issue.State "open"}}<form method="post" class="inlineform"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="action" value="close"><button class="btn small" type="submit">Close issue</button></form>
 {{else}}<form method="post" class="inlineform"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="action" value="reopen"><button class="btn small" type="submit">Reopen issue</button></form>{{end}}
 </div>{{end}}
 
 <div id="comments">
-{{range .Comments}}<div class="comment"><div class="meta">@{{.Author}} · {{datetime .CreatedAt}}</div><div class="md">{{.Body | md2 .MdBaseLink .MdBaseImg}}</div></div>{{end}}
+{{range .Comments}}<div class="comment"><div class="comment-head"><span>@{{.Author}}</span><span>{{datetime .CreatedAt}}</span></div><div class="comment-body md">{{.Body | md2 $.MdBaseLink $.MdBaseImg}}</div></div>{{end}}
 </div>
-{{if .User}}<div class="card"><form method="post">
+{{if .User}}<div class="panel"><form method="post">
 <input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="action" value="comment">
 <div class="field"><label for="cm-body">Comment</label><textarea id="cm-body" name="body" required placeholder="Write a comment (Markdown supported)"></textarea></div>
 <button class="btn primary" type="submit">Comment</button></form></div>

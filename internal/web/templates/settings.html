@@ -1,31 +1,33 @@
 {{template "head" .}}
-<h1 style="font-size:1.35rem">Settings — @{{.User.Username}}</h1>
-<div class="card"><h2 class="sec" style="margin-top:0">Profile</h2>
+<h1 style="font-size:var(--text-xl)">Settings <span class="muted" style="font-weight:400">@{{.User.Username}}</span></h1>
+<div class="panel" style="margin-top:16px"><h2 style="font-size:var(--text-lg);margin-top:0">Profile</h2>
 <form method="post"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="action" value="profile">
 <div class="field"><label for="pf-display">Display name</label><input id="pf-display" type="text" name="display_name" value="{{.Profile.DisplayName}}"></div>
-<div class="field"><label for="pf-bio">Bio</label><textarea id="pf-bio" name="bio" style="min-height:70px">{{.Profile.Bio}}</textarea></div>
+<div class="field"><label for="pf-bio">Bio</label><textarea id="pf-bio" name="bio" style="min-height:80px">{{.Profile.Bio}}</textarea></div>
 <button class="btn primary" type="submit">Save profile</button></form>
-<div class="kv" style="margin-top:14px">
-<span class="muted">Repo creation</span><span>{{if or .User.IsAdmin .User.CanCreateRepo}}✅ allowed{{else}}⏳ needs admin approval (forks always allowed){{end}}</span>
-<span class="muted">Admin</span><span>{{if .User.IsAdmin}}yes{{else}}no{{end}}</span>
+<div class="kv" style="margin-top:24px">
+<span class="muted">Repo creation</span><span>{{if or .User.IsAdmin .User.CanCreateRepo}}<span class="chip pub">allowed</span>{{else}}<span class="chip">needs admin approval</span> <span class="faint small">forks are always allowed</span>{{end}}</span>
+<span class="muted">Admin</span><span>{{if .User.IsAdmin}}<span class="chip amber">admin</span>{{else}}no{{end}}</span>
 <span class="muted">Joined</span><span>{{date .Profile.CreatedAt}}</span>
 </div></div>
 
-<div class="card"><h2 class="sec" style="margin-top:0">Change password</h2>
+<div class="panel" style="margin-top:16px"><h2 style="font-size:var(--text-lg);margin-top:0">Change password</h2>
 <form method="post"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="action" value="password">
 <div class="field"><label for="pf-cur">Current password</label><input id="pf-cur" type="password" name="current" required autocomplete="current-password"></div>
-<div class="field"><label for="pf-new">New password</label><input id="pf-new" type="password" name="password" required minlength="8" autocomplete="new-password"></div>
+<div class="field"><label for="pf-new">New password</label><input id="pf-new" type="password" name="password" required minlength="8" autocomplete="new-password"><div class="hint">Changing it signs out other sessions and revokes every token.</div></div>
 <button class="btn" type="submit">Change password</button></form></div>
 
-<div class="card"><h2 class="sec" style="margin-top:0">Personal access tokens</h2>
-<p class="small muted">Use a token as your <span class="mono">git push</span> password: <span class="mono">git push http://host/owner/repo.git</span> → username = your username, password = token. Tokens are shown once — copy it now.</p>
-{{if .NewToken}}<div class="flash"><div class="small">New token (copy it now, it won't be shown again):</div><div class="mono" style="word-break:break-all;font-size:1.02rem;margin-top:6px">{{.NewToken}}</div></div>{{end}}
-{{if .Tokens}}<table class="simple">{{range .Tokens}}<tr><td>{{.Name}} <span class="badge">{{.Scope}}</span></td><td class="small faint">created {{date .CreatedAt}}{{if .LastUsed}} · last used {{datetime .LastUsed}}{{else}} · never used{{end}}{{if .ExpiresAt}} · expires {{date .ExpiresAt}}{{end}}</td>
-<td style="text-align:right"><form class="inlineform" method="post"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="action" value="revoke"><input type="hidden" name="token_id" value="{{.ID}}"><button class="btn small danger" type="submit">Revoke</button></form></td></tr>{{end}}</table>{{else}}<p class="muted small">No tokens yet.</p>{{end}}
-<hr class="sep">
+<div class="panel" style="margin-top:16px"><h2 style="font-size:var(--text-lg);margin-top:0">Personal access tokens</h2>
+<p class="small muted">Use a token as your <span class="mono">git push</span> password: username is your username, password is the token. Tokens are shown once, so copy it immediately.</p>
+{{if .NewToken}}<div class="notice ok"><span class="notice-label">New token, copy it now</span><div class="mono" style="word-break:break-all;font-size:var(--text-md);margin-top:4px">{{.NewToken}}</div></div>{{end}}
+{{if .Tokens}}<div class="tablewrap"><table class="simple">{{range .Tokens}}<tr><td>{{.Name}} <span class="chip cool">{{.Scope}}</span></td><td class="small muted">Created {{date .CreatedAt}}{{if .LastUsed}}, last used {{datetime .LastUsed}}{{else}}, never used{{end}}{{if .ExpiresAt}}, expires {{date .ExpiresAt}}{{end}}</td>
+<td style="text-align:right"><form class="inlineform" method="post"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="action" value="revoke"><input type="hidden" name="token_id" value="{{.ID}}"><button class="btn small danger" type="submit">Revoke</button></form></td></tr>{{end}}</table></div>{{else}}<p class="muted small">No tokens yet.</p>{{end}}
+<hr>
 <form method="post"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="action" value="token">
+<div class="grid2">
 <div class="field"><label for="pf-tokname">Token name</label><input id="pf-tokname" type="text" name="name" placeholder="e.g. laptop" required></div>
-<div class="field"><label for="pf-tokscope">Scope</label><select id="pf-tokscope" name="scope"><option value="write">write — push &amp; API create (90 days)</option><option value="read">read-only — clone only (90 days)</option></select></div>
+<div class="field"><label for="pf-tokscope">Scope</label><select id="pf-tokscope" name="scope"><option value="write">write: push and API create (90 days)</option><option value="read">read-only: clone only (90 days)</option></select></div>
+</div>
 <div class="field"><label for="pf-tokpw">Current password (required)</label><input id="pf-tokpw" type="password" name="current_password" required autocomplete="current-password"></div>
 <button class="btn primary" type="submit">Create token</button></form></div>
 {{template "foot" .}}

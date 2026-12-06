@@ -1,22 +1,27 @@
 {{template "head" .}}
 {{template "repohead" .}}
 {{template "repotabs" .}}
-<div class="crumbs" style="margin-bottom:10px">
-<a href="/{{.Repo.OwnerName}}/{{.Repo.Name}}">{{.Repo.Name}}</a> ·
-<a href="/{{.Repo.OwnerName}}/{{.Repo.Name}}/src/{{pathEscape .Branch}}">{{.Branch}}</a>
-{{range .FileCrumbs}} / <a href="/{{$.Repo.OwnerName}}/{{$.Repo.Name}}/src/{{pathEscape $.Branch}}/{{pathEscape .Path}}">{{.Name}}</a>{{end}} /
-<span class="mono">{{.FileName}}</span>
-<span class="faint small">· {{bytes .FileSize}}{{if not .IsBinary}} · {{.Lines}} lines{{end}}</span>
-<form method="get" class="inlineform" style="margin-left:8px">
-<select name="branch" class="branchsel" onchange="this.form.submit()" aria-label="Branch">
-{{range .Branches}}<option value="{{.Name}}"{{if eq .Name $.Branch}} selected{{end}}>{{.Name}}</option>{{end}}
-</select><button class="btn small" type="submit">Switch</button></form>
+<div class="crumbs" style="margin-bottom:12px">
+<a href="/{{.Repo.OwnerName}}/{{.Repo.Name}}">{{.Repo.Name}}</a>
+<span class="sep">/</span><a href="/{{.Repo.OwnerName}}/{{.Repo.Name}}/src/{{pathEscape .Branch}}">{{.Branch}}</a>
+{{range .FileCrumbs}}<span class="sep">/</span><a href="/{{$.Repo.OwnerName}}/{{$.Repo.Name}}/src/{{pathEscape $.Branch}}/{{pathEscape .Path}}">{{.Name}}</a>{{end}}
+<span class="sep">/</span><span class="mono" style="color:var(--ink)">{{.FileName}}</span>
 </div>
-{{if .Truncated}}<div class="flash">File is larger than the 2 MB preview limit — showing the first part. <a href="/{{.Repo.OwnerName}}/{{.Repo.Name}}/archive/{{pathEscape .Branch}}.tar.gz">Download the branch archive</a> for the full file.</div>{{end}}
+<div class="rowbtns" style="justify-content:space-between;margin-bottom:12px">
+  <div class="meta">
+    <span>{{bytes .FileSize}}</span>{{if not .IsBinary}}<span>{{.Lines}} lines</span>{{end}}
+    <form method="get" class="inlineform" style="display:flex;gap:8px;align-items:center">
+      <label for="filesel" class="faint small" style="margin:0">Branch</label>
+      <select id="filesel" name="branch" class="branchsel">
+      {{range .Branches}}<option value="{{.Name}}"{{if eq .Name $.Branch}} selected{{end}}>{{.Name}}</option>{{end}}
+      </select><button class="btn small" type="submit">Switch</button></form>
+  </div>
+</div>
+{{if .Truncated}}<div class="notice"><span class="notice-label">Large file</span>This file is larger than the 2 MB preview limit, so only the first part is shown. <a href="/{{.Repo.OwnerName}}/{{.Repo.Name}}/archive/{{pathEscape .Branch}}.tar.gz">Download the branch archive</a> for the full file.</div>{{end}}
 {{if .IsBinary}}
-<div class="card empty">Binary file — preview not available.<br><br><a class="btn" href="/{{.Repo.OwnerName}}/{{.Repo.Name}}/archive/{{pathEscape .Branch}}.tar.gz">Download branch archive</a></div>
+<div class="panel empty"><div class="empty-title">Binary file</div>Preview is not available.<div style="margin-top:16px"><a class="btn" href="/{{.Repo.OwnerName}}/{{.Repo.Name}}/archive/{{pathEscape .Branch}}.tar.gz">Download branch archive</a></div></div>
 {{else}}
 <div class="codebox"><pre>{{.Content}}</pre></div>
 {{end}}
-<div style="margin-top:12px"><a class="btn small" href="/{{.Repo.OwnerName}}/{{.Repo.Name}}/src/{{pathEscape .Branch}}{{if ne .Dir "."}}/{{pathEscape .Dir}}{{end}}">← Back to folder</a></div>
+<div style="margin-top:14px"><a class="btn small" href="/{{.Repo.OwnerName}}/{{.Repo.Name}}/src/{{pathEscape .Branch}}{{if ne .Dir "."}}/{{pathEscape .Dir}}{{end}}">Back to folder</a></div>
 {{template "foot" .}}

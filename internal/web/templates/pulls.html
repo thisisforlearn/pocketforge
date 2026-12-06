@@ -1,7 +1,7 @@
 {{template "head" .}}
 {{template "repohead" .}}
 {{template "repotabs" .}}
-<div class="rowbtns" style="justify-content:space-between;margin-bottom:12px">
+<div class="rowbtns" style="justify-content:space-between;margin-bottom:14px">
 <div class="rowbtns">
 <a class="btn small{{if eq .StateFilter "open"}} primary{{end}}" href="?state=open">Open</a>
 <a class="btn small{{if eq .StateFilter "merged"}} primary{{end}}" href="?state=merged">Merged</a>
@@ -10,9 +10,10 @@
 </div>
 {{if .User}}<a class="btn primary small" href="/{{.Repo.OwnerName}}/{{.Repo.Name}}/pulls/new">New pull request</a>{{end}}
 </div>
-{{if .Pulls}}<div class="card" style="padding:4px 14px">
-{{range .Pulls}}<div class="listrow"><span>{{if eq .State "open"}}🟢{{else if eq .State "merged"}}🟣{{else}}🔴{{end}}</span>
-<div class="grow"><a class="titlelink" href="/{{$.Repo.OwnerName}}/{{$.Repo.Name}}/pulls/{{.Number}}">#{{.Number}} {{.Title}}</a>
-<div class="small faint">@{{.Author}} wants to merge <span class="mono">{{if .SourceOwner}}{{.SourceOwner}}:{{end}}{{.SourceBranch}}</span> → <span class="mono">{{.TargetBranch}}</span> · {{.State}} · {{date .CreatedAt}}</div></div></div>{{end}}
-</div>{{else}}<div class="card empty">No pull requests in this state.</div>{{end}}
+{{if .Pulls}}<div class="panel flush"><div class="list">
+{{range .Pulls}}<div class="listrow">
+<div class="grow"><div><a class="titlelink" href="/{{$.Repo.OwnerName}}/{{$.Repo.Name}}/pulls/{{.Number}}">#{{.Number}} {{.Title}}</a>
+{{if eq .State "open"}}<span class="chip open">open</span>{{else if eq .State "merged"}}<span class="chip merged">merged</span>{{else}}<span class="chip closed">closed</span>{{end}}</div>
+<div class="meta"><span>@{{.Author}}</span><span>wants to merge <span class="mono">{{if .SourceOwner}}{{.SourceOwner}}:{{end}}{{.SourceBranch}}</span> into <span class="mono">{{.TargetBranch}}</span></span><span>{{date .CreatedAt}}</span></div></div></div>{{end}}
+</div></div>{{else}}<div class="panel empty"><div class="empty-title">No pull requests in this state</div></div>{{end}}
 {{template "foot" .}}

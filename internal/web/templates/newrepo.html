@@ -1,32 +1,33 @@
 {{template "head" .}}
 <div style="max-width:640px">
 {{if .IsFork}}
-<h1 style="font-size:1.35rem">Fork <a href="/{{.Source.OwnerName}}/{{.Source.Name}}">{{.Source.OwnerName}}/{{.Source.Name}}</a></h1>
-<p class="muted">Forks are allowed for everyone who can read the source — no repo-creation approval needed.</p>
+<h1 style="font-size:var(--text-xl)">Fork <a href="/{{.Source.OwnerName}}/{{.Source.Name}}">{{.Source.OwnerName}}/{{.Source.Name}}</a></h1>
+<p class="muted">Forks are allowed for everyone who can read the source, with no repo-creation approval needed.</p>
 <form method="post" action="/{{.Source.OwnerName}}/{{.Source.Name}}/fork">
 {{else}}
-<h1 style="font-size:1.35rem">Create a new repository</h1>
-{{if not .CanCreate}}<div class="errbox">Your account doesn't have repo-creation permission yet. The admin can approve you in the admin panel. You can still fork any public project.</div>{{end}}
+<h1 style="font-size:var(--text-xl)">Create a new repository</h1>
+{{if not .CanCreate}}<div class="notice bad"><span class="notice-label">Needs approval</span>Your account doesn't have repo-creation permission yet. The admin can approve you in the admin panel. You can still fork any public project.</div>{{end}}
 <form method="post" action="/new">
 {{end}}
   <input type="hidden" name="csrf" value="{{.CSRF}}">
-  {{if .Orgs}}<div class="field"><label for="owner_kind">Owner</label>
+  {{if .Orgs}}<div class="grid2">
+  <div class="field"><label for="owner_kind">Owner</label>
     <select name="owner_kind" id="owner_kind">
       <option value="user">Personal</option>
-      <option value="org">Organization (choose below)</option>
+      <option value="org">Organization</option>
     </select></div>
   <div class="field"><label for="owner_id">Organization</label>
     <select id="owner_id" name="owner_id">{{range .Orgs}}<option value="{{.ID}}">{{.Name}}</option>{{end}}</select>
-    <div class="hint">Used only when Owner = Organization.</div>
-  </div>{{end}}
-  <div class="field"><label for="n">Repository name *</label><input id="n" type="text" name="name" required value="{{.NameInput}}" autocapitalize="none" placeholder="my-project"></div>
+    <div class="hint">Used only when Owner is Organization.</div>
+  </div></div>{{end}}
+  <div class="field"><label for="n">Repository name</label><input id="n" type="text" name="name" required value="{{.NameInput}}" autocapitalize="none" placeholder="my-project"></div>
   <div class="field"><label for="d">Description</label><input id="d" type="text" name="description" value="{{.DescInput}}"></div>
   <div class="field"><label for="repo-vis">Visibility</label>
     <select id="repo-vis" name="visibility">
-      <option value="public"{{if .IsFork}}{{if eq .Source.Visibility "public"}} selected{{end}}{{end}}>Public — anyone can clone</option>
-      <option value="private"{{if .IsFork}}{{if eq .Source.Visibility "private"}} selected{{end}}{{end}}>Private — only collaborators</option>
+      <option value="public"{{if .IsFork}}{{if eq .Source.Visibility "public"}} selected{{end}}{{end}}>Public: anyone can clone</option>
+      <option value="private"{{if .IsFork}}{{if eq .Source.Visibility "private"}} selected{{end}}{{end}}>Private: only collaborators</option>
     </select></div>
-  {{if not .IsFork}}<div class="field"><label><input type="checkbox" name="initialize" value="1" checked style="width:auto;min-height:auto"> Initialize with a README commit</label></div>{{end}}
+  {{if not .IsFork}}<div class="field"><label style="display:flex;gap:8px;align-items:center"><input type="checkbox" name="initialize" value="1" checked style="width:auto;min-height:auto"> Initialize with a README commit</label></div>{{end}}
   <div class="rowbtns">
     {{if .IsFork}}<button class="btn primary" type="submit">Create fork</button>
     {{else}}<button class="btn primary" type="submit" {{if not .CanCreate}}disabled{{end}}>Create repository</button>{{end}}

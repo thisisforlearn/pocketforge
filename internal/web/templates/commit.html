@@ -1,12 +1,15 @@
 {{template "head" .}}
 {{template "repohead" .}}
 {{template "repotabs" .}}
-<h1 class="mono" style="font-size:1.05rem"><span class="sha">{{.Commit.Short}}</span> {{.Commit.Subject}}</h1>
-<p class="muted small">{{.Commit.Author}} committed {{datetime .Commit.Date}}{{if .Commit.Parents}} · {{range $i,$p := split .Commit.Parents " "}}{{if $i}} · {{end}}parent <a class="mono" href="/{{$.Repo.OwnerName}}/{{$.Repo.Name}}/commit/{{$p}}">{{sha7 $p}}</a>{{end}}{{end}}</p>
-{{if .CommitBody}}<div class="card"><pre style="white-space:pre-wrap;margin:0;font:inherit">{{.CommitBody}}</pre></div>{{end}}
+<h1 class="mono" style="font-size:var(--text-lg)"><span class="sha">{{.Commit.Short}}</span> {{.Commit.Subject}}</h1>
+<div class="meta" style="margin-bottom:16px">
+  <span>{{.Commit.Author}}</span><span>Committed {{datetime .Commit.Date}}</span>
+  {{if .Commit.Parents}}{{range $i,$p := split .Commit.Parents " "}}<span>Parent <a class="mono" href="/{{$.Repo.OwnerName}}/{{$.Repo.Name}}/commit/{{$p}}">{{sha7 $p}}</a></span>{{end}}{{end}}
+</div>
+{{if .CommitBody}}<div class="panel"><pre style="white-space:pre-wrap;margin:0;font:inherit">{{.CommitBody}}</pre></div>{{end}}
 {{if .DiffStat}}<h2 class="sec">Changed files</h2><div class="codebox"><pre class="diff">{{.DiffStat}}</pre></div>{{end}}
 <h2 class="sec">Diff</h2>
 {{if .Diff}}<div class="codebox diff">{{range splitLines .Diff}}<div class="{{diffClass .}}">{{.}}</div>{{end}}</div>
 {{if .DiffTruncated}}<p class="hint">Diff truncated at 512 KB for phone performance. Clone the repo to see everything.</p>{{end}}
-{{else}}<div class="card empty">No diff available (root commit or binary-only change).</div>{{end}}
+{{else}}<div class="panel empty"><div class="empty-title">No diff available</div>Root commit or binary-only change.</div>{{end}}
 {{template "foot" .}}

@@ -1,51 +1,66 @@
 {{template "head" .}}
 {{template "repohead" .}}
 {{template "repotabs" .}}
-{{with .Repo}}
-{{if and $.IsFork $.ForkSourceOwner}}<p class="small muted">Forked from <a href="/{{$.ForkSourceOwner}}/{{$.ForkSourceName}}">{{$.ForkSourceOwner}}/{{$.ForkSourceName}}</a></p>{{end}}
-{{end}}
+<div class="repo-body">
+<div>
+{{with .Repo}}{{if and $.IsFork $.ForkSourceOwner}}<p class="small muted">Forked from <a href="/{{$.ForkSourceOwner}}/{{$.ForkSourceName}}">{{$.ForkSourceOwner}}/{{$.ForkSourceName}}</a></p>{{end}}{{end}}
 {{if .IsEmpty}}
-<div class="card">
+<div class="panel">
 <h2 style="margin-top:0">This repository is empty</h2>
 <p class="muted">Push your first commit:</p>
 <div class="codebox"><pre>git remote add origin {{.CloneURL}}
 git branch -M main
 git push -u origin main</pre></div>
-<p class="hint">Use your PocketForge username and a personal access token (Settings → tokens) as the password. Pushes over 90 MB are split server-side into ≤40 MB parts.</p>
+<p class="hint">Use your PocketForge username and a personal access token (Settings, then tokens) as the password. Pushes over 90 MB are split server-side into parts under 40 MB.</p>
 </div>
 {{else}}
-<div class="rowbtns" style="margin-bottom:10px;justify-content:space-between">
+<div class="rowbtns" style="margin-bottom:12px;justify-content:space-between">
   <form method="get" action="{{if .Subpath}}/{{.Repo.OwnerName}}/{{.Repo.Name}}/src/{{pathEscape .Branch}}/{{pathEscape .Subpath}}{{else}}/{{.Repo.OwnerName}}/{{.Repo.Name}}{{end}}" class="rowbtns">
-    <select name="branch" class="branchsel" onchange="this.form.submit()" aria-label="Branch">
+    <label for="branchsel" class="faint small" style="margin:0">Branch</label>
+    <select id="branchsel" name="branch" class="branchsel" onchange="this.form.submit()">
       {{range .Branches}}<option value="{{.Name}}"{{if eq .Name $.Branch}} selected{{end}}>{{.Name}}{{if .IsDefault}} (default){{end}}</option>{{end}}
     </select>
+    <button class="btn small" type="submit">Switch</button>
   </form>
-  <span class="small muted"><a href="/{{.Repo.OwnerName}}/{{.Repo.Name}}/commits/{{pathEscape .Branch}}">⑂ {{.Branch}} history</a>{{if .LatestCommit}} · <a class="sha" href="/{{.Repo.OwnerName}}/{{.Repo.Name}}/commit/{{.LatestCommit.Sha}}">{{.LatestCommit.Short}}</a> {{.LatestCommit.Subject}}{{end}}</span>
+  <div class="meta">
+    <a href="/{{.Repo.OwnerName}}/{{.Repo.Name}}/commits/{{pathEscape .Branch}}">History</a>
+    {{if .LatestCommit}}<a class="sha" href="/{{.Repo.OwnerName}}/{{.Repo.Name}}/commit/{{.LatestCommit.Sha}}">{{.LatestCommit.Short}}</a> <span>{{.LatestCommit.Subject}}</span>{{end}}
+  </div>
 </div>
 
 {{if .Subpath}}<div class="crumbs" style="margin-bottom:10px">
-<a href="/{{.Repo.OwnerName}}/{{.Repo.Name}}">{{.Repo.Name}}</a> / {{range $i,$c := .Crumbs}}{{if $i}}<span class="faint">/</span> {{end}}<a href="/{{$.Repo.OwnerName}}/{{$.Repo.Name}}/src/{{pathEscape $.Branch}}/{{pathEscape $c.Path}}">{{$c.Name}}</a>{{end}}
+<a href="/{{.Repo.OwnerName}}/{{.Repo.Name}}">{{.Repo.Name}}</a>{{range $i,$c := .Crumbs}}<span class="sep">/</span><a href="/{{$.Repo.OwnerName}}/{{$.Repo.Name}}/src/{{pathEscape $.Branch}}/{{pathEscape $c.Path}}">{{$c.Name}}</a>{{end}}
 </div>{{end}}
 
-{{if .TreeError}}<div class="errbox">{{.TreeError}}</div>{{end}}
+{{if .TreeError}}<div class="notice bad"><span class="notice-label">Couldn't open</span>{{.TreeError}}</div>{{end}}
 <div class="filewrap">
 <table class="filelist" aria-label="Files">
-{{if .Subpath}}<tr><td class="ic">↩</td><td><a href="/{{.Repo.OwnerName}}/{{.Repo.Name}}/src/{{pathEscape .Branch}}{{if .ParentPath}}/{{pathEscape .ParentPath}}{{end}}">..</a></td><td></td><td class="sz"></td></tr>{{end}}
-{{range .Entries}}<tr><td class="ic">{{if eq .Type "tree"}}📁{{else}}📄{{end}}</td>
+{{if .Subpath}}<tr><td class="ic"><span class="ico ico-dir" aria-hidden="true"></span></td><td><a href="/{{.Repo.OwnerName}}/{{.Repo.Name}}/src/{{pathEscape .Branch}}{{if .ParentPath}}/{{pathEscape .ParentPath}}{{end}}">..</a></td><td></td><td class="sz"></td></tr>{{end}}
+{{range .Entries}}<tr><td class="ic">{{if eq .Type "tree"}}<span class="ico ico-dir" aria-hidden="true"></span>{{else}}<span class="ico ico-file" aria-hidden="true"></span>{{end}}</td>
 <td>{{if eq .Type "tree"}}<a href="/{{$.Repo.OwnerName}}/{{$.Repo.Name}}/src/{{pathEscape $.Branch}}/{{if $.Subpath}}{{pathEscape $.Subpath}}/{{end}}{{pathEscape .Name}}">{{.Name}}/</a>{{else}}<a href="/{{$.Repo.OwnerName}}/{{$.Repo.Name}}/blob/{{pathEscape $.Branch}}/{{if $.Subpath}}{{pathEscape $.Subpath}}/{{end}}{{pathEscape .Name}}">{{.Name}}</a>{{end}}</td>
-<td class="mono small faint">{{sha7 .Sha}}</td><td class="sz">{{if ge .Size 0}}{{bytes .Size}}{{end}}</td></tr>
+<td class="small"><span class="sha">{{sha7 .Sha}}</span></td><td class="sz">{{if ge .Size 0}}{{bytes .Size}}{{end}}</td></tr>
 {{end}}
 {{if not .Entries}}<tr><td colspan="4" class="empty">No files here.</td></tr>{{end}}
 </table></div>
 
-<div class="card clonebox" style="margin-top:14px">
-<label class="small muted" style="flex-basis:100%">Clone / push URL (token auth)</label>
-<input class="mono" readonly id="cloneurl" value="{{.CloneURL}}">
-<button class="btn small" type="button" onclick="var i=document.getElementById('cloneurl');i.select();navigator.clipboard&&navigator.clipboard.writeText(i.value);this.textContent='Copied'">Copy</button>
-<a class="btn small" href="/{{.Repo.OwnerName}}/{{.Repo.Name}}/archive/{{pathEscape .Branch}}.tar.gz">↓ .tar.gz</a>
-<a class="btn small" href="/{{.Repo.OwnerName}}/{{.Repo.Name}}/archive/{{pathEscape .Branch}}.zip">↓ .zip</a>
-</div>
-
-{{if .ReadmeHTML}}<h2 class="sec">README</h2><div class="card md">{{.ReadmeHTML}}</div>{{end}}
+{{if .ReadmeHTML}}<h2 class="sec">README</h2><div class="panel md">{{.ReadmeHTML}}</div>{{end}}
 {{end}}
+</div>
+<aside class="side">
+<div class="panel">
+<h2>Clone</h2>
+<div class="clonebox">
+<div class="clone-row">
+<input class="mono" readonly id="cloneurl" value="{{.CloneURL}}" aria-label="Clone URL">
+<button class="btn small" type="button" onclick="var i=document.getElementById('cloneurl');i.select();navigator.clipboard&&navigator.clipboard.writeText(i.value);this.textContent='Copied'">Copy</button>
+</div>
+<div class="rowbtns">
+<a class="btn small" href="/{{.Repo.OwnerName}}/{{.Repo.Name}}/archive/{{pathEscape .Branch}}.tar.gz">Source (.tar.gz)</a>
+<a class="btn small" href="/{{.Repo.OwnerName}}/{{.Repo.Name}}/archive/{{pathEscape .Branch}}.zip">Source (.zip)</a>
+</div>
+<p class="hint" style="margin:0">HTTPS with a personal access token as the password.</p>
+</div>
+</div>
+</aside>
+</div>
 {{template "foot" .}}

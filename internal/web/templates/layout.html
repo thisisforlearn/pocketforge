@@ -3,22 +3,22 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#101214">
+<meta name="theme-color" content="#141619">
 <title>{{.Title}} · {{.SiteName}}</title>
 <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
 <header class="topbar"><div class="topbar-in">
   <a class="brand" href="/">Pocket<span class="dot">Forge</span></a>
-  <nav class="nav">
+  <nav class="nav" aria-label="Main">
     <a href="/explore">Explore</a>
     {{if .User}}<a href="/">Dashboard</a><a href="/new">New repo</a>{{end}}
     {{if and .User .User.IsAdmin}}<a href="/admin">Admin</a>{{end}}
   </nav>
-  <form class="topsearch" method="get" action="/explore">
-    <input type="text" name="q" placeholder="Search repos…" value="{{.Q}}" aria-label="Search">
+  <form class="topsearch" method="get" action="/explore" role="search">
+    <input type="search" name="q" placeholder="Search repos" value="{{.Q}}" aria-label="Search repositories">
   </form>
-  <nav class="nav">
+  <nav class="nav" aria-label="Account">
     {{if .User}}
       <a href="/{{.User.Username}}">@{{.User.Username}}</a>
       <a href="/settings">Settings</a>
@@ -30,12 +30,17 @@
   </nav>
 </div></header>
 <main class="wrap">
-{{if .Flash}}<div class="flash" role="status">{{.Flash}}</div>{{end}}
-{{if .Err}}<div class="errbox" role="alert">{{.Err}}</div>{{end}}
+{{if .Flash}}<div class="notice ok" role="status"><span class="notice-label">Done</span>{{.Flash}}</div>{{end}}
+{{if .Err}}<div class="notice bad" role="alert"><span class="notice-label">Couldn't do that</span>{{.Err}}</div>{{end}}
 {{end}}
 {{define "foot"}}</main>
 <footer class="footer">
-  {{.SiteName}} v{{.Version}} — made by <a href="https://github.com/thisisforlearn">Vaibhav</a> · GPL-3.0 · runs happy on a phone
+  <div class="meta">
+    <span>{{.SiteName}} v{{.Version}}</span>
+    <span>Made by <a href="https://github.com/thisisforlearn">Vaibhav</a></span>
+    <span>GPL-3.0</span>
+    <span>Runs on a phone</span>
+  </div>
 </footer>
 </body>
 </html>
@@ -53,15 +58,15 @@
 {{define "repohead"}}
 <div class="repohead">
   <span class="avatar" aria-hidden="true">{{initial .Repo.OwnerName}}</span>
-  <div style="flex:1;min-width:200px">
-    <h1><a href="/{{.Repo.OwnerName}}">{{.Repo.OwnerName}}</a> / <a href="/{{.Repo.OwnerName}}/{{.Repo.Name}}">{{.Repo.Name}}</a>
-    {{if eq .Repo.Visibility "private"}}<span class="badge pri">Private</span>{{else}}<span class="badge pub">Public</span>{{end}}
-    {{if .Repo.ForkedFromID}}<span class="badge">fork</span>{{end}}</h1>
-    {{if .Repo.Description}}<div class="muted small" style="margin-top:3px">{{.Repo.Description}}</div>{{end}}
+  <div class="grow">
+    <h1><a href="/{{.Repo.OwnerName}}">{{.Repo.OwnerName}}</a><span class="muted" style="font-weight:400">/</span><a href="/{{.Repo.OwnerName}}/{{.Repo.Name}}">{{.Repo.Name}}</a>
+    {{if eq .Repo.Visibility "private"}}<span class="chip pri">private</span>{{else}}<span class="chip pub">public</span>{{end}}
+    {{if .Repo.ForkedFromID}}<span class="chip">fork</span>{{end}}</h1>
+    {{if .Repo.Description}}<div class="muted small" style="margin-top:4px">{{.Repo.Description}}</div>{{end}}
   </div>
   <div class="rowbtns">
-    {{if .User}}<form method="post" action="/{{.Repo.OwnerName}}/{{.Repo.Name}}/star"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="back" value="{{.Back}}"><button class="btn small" type="submit">{{if .Starred}}★ Starred{{else}}☆ Star{{end}} <span class="count">{{.Repo.StarCount}}</span></button></form>{{else}}<span class="badge">★ {{.Repo.StarCount}}</span>{{end}}
-    {{if .User}}<a class="btn small" href="/{{.Repo.OwnerName}}/{{.Repo.Name}}/fork">⑂ Fork <span class="count">{{.Repo.ForkCount}}</span></a>{{end}}
+    {{if .User}}<form method="post" action="/{{.Repo.OwnerName}}/{{.Repo.Name}}/star"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="back" value="{{.Back}}"><button class="btn small" type="submit">{{if .Starred}}Starred{{else}}Star{{end}} <span class="count">{{.Repo.StarCount}}</span></button></form>{{else}}<span class="chip">Star <span class="count">{{.Repo.StarCount}}</span></span>{{end}}
+    {{if .User}}<a class="btn small" href="/{{.Repo.OwnerName}}/{{.Repo.Name}}/fork">Fork <span class="count">{{.Repo.ForkCount}}</span></a>{{end}}
   </div>
 </div>
 {{end}}
